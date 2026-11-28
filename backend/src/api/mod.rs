@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 
 use axum::{
@@ -18,6 +17,11 @@ use crate::{
     summary::{self, Summary},
 };
 
+#[derive(Serialize)]
+struct HealthResponse {
+    status: String,
+}
+
 struct AppState {
     client: IntervalsClient,
 }
@@ -34,15 +38,21 @@ struct DashboardResponse {
     readiness: Readiness,
 }
 
+async fn health(_State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    Json(HealthResponse { status: "ok".into() })
+}
+
 pub fn router(client: IntervalsClient) -> Router {
     let state = Arc::new(AppState { client });
 
+    // CORS: Allow frontend dev server (localhost:5173), production origins, and * for local testing
     let cors = CorsLayer::new()
-        .allow_origin(HeaderValue::from_static("http://localhost:5173"))
-        .allow_methods([Method::GET])
-        .allow_headers([header::CONTENT_TYPE]);
+        .allow_origin([HeaderValue::from_static("http://localhost:5173"), HeaderValue::from_static("*")])
+        .allow_methods([Method::GET, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::ACCEPT, header::ORIGIN]);
 
     Router::new()
+        .route("/health", get(health))
         .route("/api/dashboard", get(dashboard))
         .layer(cors)
         .with_state(state)

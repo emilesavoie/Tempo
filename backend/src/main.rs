@@ -15,7 +15,7 @@ use chrono::{Duration, Local};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "tricoach", about = "AI triathlon planner backed by intervals.icu")]
+#[command(name = "tempo", about = "Triathlon training dashboard powered by intervals.icu")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -28,11 +28,11 @@ enum Command {
         /// How many days of weekly history to include
         #[arg(long, default_value_t = 28)]
         days: i64,
-        /// Print JSON (the form we'll later hand to the LLM) instead of text
+        /// Print JSON instead of text
         #[arg(long)]
         json: bool,
     },
-    /// Rules-based daily check: go, go easy, or rest
+    /// Rules-based daily check: GO, EASY, or REST
     Readiness {
         /// Print JSON instead of text
         #[arg(long)]
@@ -84,7 +84,7 @@ async fn main() -> Result<()> {
             keep,
             cleanup,
         } => run_write_test(send, keep, cleanup).await,
-        Command::Serve { host, port } => run_server(&host, port).await
+        Command::Serve { host, port } => run_server(&host, port).await,
     }
 }
 
@@ -181,7 +181,7 @@ async fn run_write_test(send: bool, keep: bool, cleanup: bool) -> Result<()> {
     );
 
     if keep {
-        println!("\nLeft on your calendar. Remove it later with: tricoach write-test --cleanup");
+        println!("\nLeft on your calendar. Remove it later with: tempo write-test --cleanup");
         return Ok(());
     }
 
@@ -210,6 +210,7 @@ async fn run_server(host: &str, port: u16) -> Result<()> {
 
     println!("Tempo API listening on http://{address}");
     println!("Dashboard endpoint: http://{address}/api/dashboard");
+    println!("Health check: http://{address}/health");
 
     axum::serve(listener, app)
         .await

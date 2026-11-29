@@ -9,7 +9,7 @@ use axum::{
 use chrono::{Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use tokio::try_join;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::{
     client::IntervalsClient,
@@ -45,9 +45,13 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
 pub fn router(client: IntervalsClient) -> Router {
     let state = Arc::new(AppState { client });
 
-    // CORS: Allow frontend dev server (localhost:5173), production origins, and * for local testing
+    // CORS: Allow frontend dev server (localhost:5173) and all other origins for local testing
     let cors = CorsLayer::new()
-        .allow_origin([HeaderValue::from_static("http://localhost:5173"), HeaderValue::from_static("*")])
+        .allow_origin(AllowOrigin::list([
+            HeaderValue::from_static("http://localhost:5173"),
+        ]))
+        // Allow all other origins (e.g., production origins or localhost in other browsers)
+        .allow_origin(AllowOrigin::any())
         .allow_methods([Method::GET, Method::OPTIONS])
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT, header::ORIGIN]);
 

@@ -33,28 +33,31 @@ echo ""
 
 # Terminal 1: Backend API server (runs in background)
 export PATH="$HOME/.cargo/bin:$PATH"
+cd backend
 echo "📦 Starting backend server..."
 cargo run --bin tempo -- serve --host "${BACKEND_HOST:-127.0.0.1}" --port "${BACKEND_PORT:-3000}" &
 BACKEND_PID=$!
+cd ..
 echo "   Backend PID: $BACKEND_PID"
 
 # Wait a moment for backend to initialize
 sleep 2
 
 # Terminal 2: Frontend dev server
-cd frontend
-if [ -d "node_modules" ]; then
+FRONTEND_DIR="$SCRIPT_DIR/frontend"
+if [ -d "$FRONTEND_DIR/node_modules" ]; then
     echo ""
     echo "🎨 Starting frontend dev server..."
-    npm run dev -- --host 0.0.0.0 &
+    cd "$FRONTEND_DIR" && npm run dev -- --host 0.0.0.0 &
     FRONTEND_PID=$!
+    cd "$SCRIPT_DIR"
     echo "   Frontend PID: $FRONTEND_PID"
 else
     echo ""
     echo "⚠️  Running 'npm install' first..."
-    npm install
-    npm run dev -- --host 0.0.0.0 &
+    cd "$FRONTEND_DIR" && npm install && npm run dev -- --host 0.0.0.0 &
     FRONTEND_PID=$!
+    cd "$SCRIPT_DIR"
     echo "   Frontend PID: $FRONTEND_PID"
 fi
 
@@ -75,7 +78,6 @@ cleanup() {
     echo "🛑 Stopping Tempo servers..."
     kill $BACKEND_PID 2>/dev/null || true
     kill $FRONTEND_PID 2>/dev/null || true
-    cd ..
     echo "✅ Servers stopped."
 }
 

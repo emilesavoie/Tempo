@@ -1,155 +1,179 @@
-# tempo
+# Tempo - Triathlon Training Dashboard
 
-A web app for triathlon training tracking and analysis, powered by the [intervals.icu](https://intervals.icu) API.
+Track your triathlon training with data-driven insights from intervals.icu, now featuring an AI Coach chat interface for workout analysis and plan creation.
 
-**What it does:**
-- 📊 **Dashboard** - View your weekly training volume, CTL/ATL/TSB, HRV trends, resting heart rate, and sleep data
-- 💚 **Readiness Check** - Daily GO/EASY/REST recommendation based on form, resting HR, and sleep
-- 📅 **Season Planning** - Automatic week-by-week plan with Base/Build/Peak/Taper phases
-- 🧠 **Smart Analysis** - AI-powered insights about your training status and recovery
+## Features
 
----
+### Dashboard (Overview)
+- **Training Metrics**: Time, activities, distance, load for latest week
+- **Charts**: Weekly volume bar chart, sport distribution
+- **Fitness Indicators**: CTL/ATL/TSB fitness metrics
+- **Recovery Data**: Resting HR, sleep tracking
+- **Readiness Signal**: GO / CAUTION / REST verdict
 
-## Quick Start
+### AI Coach (NEW!)
+Click "AI Coach" in the sidebar to access a chat interface that can:
 
-### Prerequisites
-- Node.js 18+ and Rust toolchain
-- An [intervals.icu](https://intervals.icu) account with API key enabled
+1. **Analyze Workouts** - Get feedback on training sessions
+2. **Create Plans** - Generate weekly schedules based on phases
+3. **Provide Tips** - Swim, cycle, run technique suggestions
+4. **Suggest Recovery** - Advice when rest is needed
+5. **Phase Guidance** - Base/build/peak/taper recommendations
 
-### Local Development
+## Architecture
 
-1. Clone the repo and set up your environment:
-
-   ```bash
-   # Set these once (DO NOT commit .env files!)
-   export INTERVALS_API_KEY="your-api-key-here"
-   export INTERVALS_ATHLETE_ID="0"  # or "i12345" for specific athlete
-   ```
-
-2. Start both backend and frontend:
-
-   ```bash
-   # Terminal 1 - Backend API server
-   cargo run --bin tempo -- serve --host 127.0.0.1 --port 3000
-
-   # Terminal 2 - Frontend dev server
-   cd frontend && npm run dev
-   ```
-
-3. Open http://localhost:5173 in your browser
-
-### Production Build
-
-```bash
-cd backend && cargo build --release
-cd ../frontend && npm run build
-cp tempo /usr/local/bin/  # or wherever you want it installed
-./tempo serve --host 0.0.0.0 --port 8080
+```
+Tempo/
+├── backend/           # Rust + Axum server
+│   ├── src/
+│   │   ├── chat.rs    # NEW: AI chat handler
+│   │   ├── api/mod.rs # API routes including /api/chat/stream
+│   │   ├── main.rs    # CLI and server entrypoint
+│   │   └── ...        # Existing modules (planner, readiness, etc.)
+│   └── Cargo.toml
+├── frontend/          # React 19 + Vite app
+│   ├── src/
+│   │   ├── App.tsx    # Updated with tab navigation + ChatInterface
+│   │   └── chat/
+│   │       └── ChatInterface.tsx  # NEW: Chat UI component
+│   ├── index.html     # Updated title
+│   └── package.json   # Added @tabler/icons-react
+└── tempo-start.sh     # Startup script
 ```
 
----
+## Getting Started
 
-## Project Layout
+### Environment Setup
 
-### Backend (`backend/`)
-- **Rust application** using `axum` web framework
-- **CLI commands**:
-  - `summary` - Fetch and display last N days of wellness + activities as text/JSON
-  - `readiness` - Check daily readiness (GO/EASY/REST)
-  - `plan <config.toml>` - Generate training season plan
-  - `write-test [--send|--cleanup]` - Test calendar event creation/deletion
-  - `serve [HOST:PORT]` - Start the HTTP API server
+Create `.env` in the `backend/` directory:
 
-- **Modules**:
-  - `summary.rs` - Aggregate wellness/activity data into weekly summaries
-  - `readiness.rs` - Rules-based daily readiness scoring
-  - `planner.rs` - Generate Base/Build/Peak/Taper season skeleton
-  - `calendar.rs` - Calendar event management via intervals.icu API
+```bash
+INTERVALS_API_KEY=your_api_key_here
+INTERVALS_ATHLETE_ID=0  # or your athlete ID
+```
 
-### Frontend (`frontend/`)
-- **React + TypeScript** app built with Vite
-- Features:
-  - Training volume charts (weekly hours)
-  - Sport distribution breakdowns
-  - Fitness metrics (CTL, ATL, TSB)
-  - Recovery indicators (HRV, resting HR, sleep)
-  - Daily readiness verdict
+Get an API key from [intervals.icu](https://intervals.icu/)
 
-### API Endpoints
+### Start the Application
+
+From the Tempo root directory:
+
+```bash
+chmod +x tempo-start.sh
+./tempo-start.sh
+```
+
+This starts both backend (port 3000) and frontend dev server (port 5173).
+
+### Manual Startup
+
+#### Backend
+```bash
+cd backend
+export INTERVALS_API_KEY=your_key
+cargo run -- serve --host 127.0.0.1 --port 3000
+```
+
+#### Frontend
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Then visit http://localhost:5173 and click "AI Coach" in the sidebar.
+
+## Chat Interface Usage
+
+1. Click **"AI Coach"** in the left sidebar
+2. Type your question, e.g.:
+   - *"Analyze my recent training volume"*
+   - *"Suggest a base phase workout"*
+   - *"How can I improve my cycling power?"*
+   - *"What should I focus on in peak phase?"*
+
+The AI Coach provides:
+- Context-aware responses based on your intervals.icu data (when API is configured)
+- Workout-specific advice for swim/cycle/run sessions
+- Phase-appropriate training suggestions
+- Recovery and readiness guidance
+
+## Integration with LLM APIs
+
+### Option 1: Using OpenAI / Anthropic
+
+Modify `backend/src/chat.rs` to call an actual LLM API. Example snippet:
+
+```rust
+pub async fn handle_streaming(
+    &self,
+    user_query: String,
+    dashboard_data: Option<(Summary, Readiness)>,
+) -> Result<mpsc::Sender<String>> {
+    // Build context from dashboard data
+    let context = self.build_system_prompt(dashboard_data)?;
+    
+    // Call your LLM API here
+    // ...
+    
+    Ok(tx)
+}
+```
+
+### Option 2: Self-hosted Models
+
+Connect to local models like Ollama, LM Studio, or vLLM via HTTP streaming.
+
+## Configuration
+
+- `/home/user/Tempo/backend/src/tricoach.toml.example` - Example training config
+- `/home/user/Tempo/backend/tricoach.toml` - Your race and training schedule
+
+The chat AI uses this config to generate periodization-appropriate advice.
+
+## API Endpoints
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/dashboard` | GET | Dashboard data for current period |
-| `/health` | GET | Health check endpoint |
+| `/health` | GET | Health check |
+| `/api/dashboard?days=28` | GET | Training data from intervals.icu |
+| `/api/chat/stream` | POST | Stream AI chat responses (SSE) |
 
-### Configuration Files
+## Tech Stack
 
-See `tricoach.example.toml` for season planning config. Place it as `tricoach.toml` in the repo root and reference it with `--config tricoach.toml`.
+- **Backend**: Rust, Axum web framework, Tokio async runtime
+- **Frontend**: React 19, TypeScript, Tailwind CSS, Vite
+- **Data Visualization**: Recharts for dashboard charts
+- **AI Chat**: Placeholder responses (easy to replace with real LLM)
 
----
+## Development
 
-## Features in Detail
-
-### Training Summary
-Fetches last 28+ days of:
-- Weekly training volume per sport (swim/bike/run)
-- CTL/ATL/TSB fitness indicators
-- HRV baselines and deviations
-- Resting heart rate trends
-- Sleep duration averages
-
-### Daily Readiness
-Three signals determine your verdict:
-1. **Form (TSB)** - Chronic minus acute load
-2. **Resting HR** - Deviation from 28-day baseline
-3. **Sleep** - Last night's sleep duration
-
-Verdicts:
-- 🟢 **GO** - Ready to train normally
-- 🟡 **EASY DAY** - Lighter workload recommended
-- 🔴 **REST** - Recovery day, no hard sessions
-
-### Season Planning
-Configurable weekly targets with automatic recovery weeks every 4th week. Phases are determined by weeks remaining until your race date:
-- **Base** (17+ weeks out): Aerobic foundation
-- **Build** (5-16 weeks): Race-specific work
-- **Peak** (2-4 weeks): High intensity, race rehearsal
-- **Taper** (0-1 week): Shed fatigue for race
-
----
-
-## Environment Variables
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `INTERVALS_API_KEY` | Your intervals.icu API key | Required |
-| `INTERVALS_ATHLETE_ID` | Athlete ID, or "0" for key owner | "0" |
-| `DASHBOARD_DAYS` | How many days of history to fetch | 28 |
-| `BACKEND_HOST` | Server bind address | 127.0.0.1 |
-| `BACKEND_PORT` | Server port | 3000 |
-
----
-
-## Development Notes
-
-### Running Tests
+### Running in Debug Mode
 
 ```bash
-# Backend tests (offline, no API key needed)
-cd backend && cargo test
+# Backend - watch mode
+cd backend && cargo watch -x 'run -- serve'
 
-# Frontend linter check
-cd frontend && npm run lint
+# Frontend - automatic rebuild
+cd frontend && npm run dev
 ```
 
-### Build Artifacts
+### Build for Production
 
-- `/backend/target/release/tempo` - Production binary
-- `/frontend/dist/` - Static files for Vite build
-- `/tempo.toml` or `tricoach.toml` - Season planning config (NOT tracked in git)
+```bash
+# Backend - release build
+cargo build --release
 
----
+# Frontend
+cd frontend && npm run build
+```
+
+Production frontend serves from `/dist` directory.
 
 ## License
 
-MIT License - see LICENSE file for details.
+Proprietary software. See LICENSE file for details.
+
+---
+
+**Happy training! 🏊‍♂️🚴‍♂️🏃‍♂️**

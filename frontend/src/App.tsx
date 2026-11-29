@@ -21,15 +21,10 @@ import {
   Dumbbell,
 } from "lucide-react";
 
-import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-} from "recharts";
+import Bot from "@tabler/icons-react/Bot";
+
+import "./index.css";
+import ChatInterface from "./chat/ChatInterface";
 
 // -----------------------------------------------------------------------------
 // API types
@@ -194,11 +189,14 @@ function getReadinessStyle(verdict: string) {
 // -----------------------------------------------------------------------------
 
 function Sidebar() {
+  const [activeTab, setActiveTab] = useState("overview");
+
   const navigation = [
-    { label: "Overview", icon: LayoutDashboard, active: true },
-    { label: "Activities", icon: Activity },
-    { label: "Analytics", icon: ChartNoAxesCombined },
-    { label: "Training", icon: CalendarDays },
+    { label: "Overview", icon: LayoutDashboard, active: true, id: "overview" },
+    { label: "Activities", icon: Activity, active: false, id: "activities" },
+    { label: "Analytics", icon: ChartNoAxesCombined, active: false, id: "analytics" },
+    { label: "Training", icon: CalendarDays, active: false, id: "training" },
+    { label: "AI Coach", icon: Bot, active: false, id: "chat" },
   ];
 
   return (
@@ -219,6 +217,7 @@ function Sidebar() {
           {navigation.map((item) => (
             <button
               key={item.label}
+              onClick={() => setActiveTab(item.id)}
               className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm transition ${
                 item.active
                   ? "bg-[#292E32] font-medium text-accent"
@@ -471,7 +470,6 @@ function FitnessCard({ fitness }: { fitness: Fitness | null }) {
   );
 }
 
-
 function RecoveryCard({ recovery }: { recovery: Recovery }) {
   const metrics = [
     {
@@ -515,7 +513,6 @@ function RecoveryCard({ recovery }: { recovery: Recovery }) {
     </section>
   );
 }
-
 
 function ReadinessCard({ readiness }: { readiness: Readiness }) {
   return (
@@ -561,7 +558,7 @@ function ReadinessCard({ readiness }: { readiness: Readiness }) {
 }
 
 // -----------------------------------------------------------------------------
-// Dashboard
+// Main App
 // -----------------------------------------------------------------------------
 
 function App() {
@@ -659,100 +656,110 @@ function App() {
       <main className="min-h-screen lg:pl-64">
         <header className="flex h-16 items-center justify-between border-b border-border px-6 lg:px-10">
           <span className="text-sm text-muted">
-            Personal performance / <span className="text-white">Overview</span>
+            Personal performance / 
+            {activeTab === "overview" && <span className="text-white">Overview</span>}
+            {activeTab === "chat" && <span className="text-white">AI Coach</span>}
+            {(activeTab === "activities" || activeTab === "analytics" || activeTab === "training") && <span className="text-white">{activeTab.charAt(0).toUpperCase() + activeTab.slice(1)}</span>}
           </span>
 
-          <div className="flex items-center gap-4">
-            <button
-              onClick={() => setRefreshKey((key) => key + 1)}
-              disabled={loading}
-              title="Refresh dashboard"
-              className="text-muted transition hover:text-white disabled:opacity-40"
-            >
-              <RefreshCw size={17} className={loading ? "animate-spin" : ""} />
-            </button>
-            <button className="text-muted transition hover:text-white">
-              <Bell size={19} />
-            </button>
-            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#343A3D]">
-              <UserRound size={16} />
-            </div>
-          </div>
-        </header>
-
-        <div className="mx-auto max-w-[1500px] space-y-8 px-6 py-8 lg:px-10">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <p className="text-xs font-medium uppercase tracking-[0.15em] text-muted">
-                {data ? formatDate(data.as_of) : "PERSONAL PERFORMANCE"}
-              </p>
-              <h1 className="mt-2 text-3xl font-semibold tracking-tight">
-                Overview
-              </h1>
-              <p className="mt-2 text-sm text-muted">
-                Here's how your training is progressing.
-              </p>
-            </div>
-
-            <span className="rounded-lg border border-border bg-surface px-4 py-2.5 text-xs text-muted">
-              Last 28 days
-            </span>
-          </div>
-
-          {loading && !data ? (
-            <div className="flex min-h-72 items-center justify-center gap-3 text-sm text-muted">
-              <RefreshCw size={18} className="animate-spin" />
-              Loading your training data...
-            </div>
-          ) : error && !data ? (
-            <div className="rounded-xl border border-red-400/30 bg-red-400/5 p-6">
-              <h2 className="font-semibold text-red-400">
-                Unable to load dashboard
-              </h2>
-              <p className="mt-2 text-sm text-muted">{error}</p>
+          {activeTab !== "chat" && (
+            <div className="flex items-center gap-4">
               <button
                 onClick={() => setRefreshKey((key) => key + 1)}
-                className="mt-5 rounded-lg border border-border px-4 py-2 text-sm hover:bg-[#292E32]"
+                disabled={loading}
+                title="Refresh dashboard"
+                className="text-muted transition hover:text-white disabled:opacity-40"
               >
-                Try again
+                <RefreshCw size={17} className={loading ? "animate-spin" : ""} />
               </button>
+              <button className="text-muted transition hover:text-white">
+                <Bell size={19} />
+              </button>
+              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#343A3D]">
+                <UserRound size={16} />
+              </div>
             </div>
-          ) : data ? (
-            <>
-              {error && (
-                <p className="text-xs text-yellow-400">
-                  Refresh failed. Showing the last successfully loaded data.
+          )}
+        </header>
+
+        {activeTab === "chat" ? (
+          <ChatInterface />
+        ) : (
+          <div className="mx-auto max-w-[1500px] space-y-8 px-6 py-8 lg:px-10">
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <p className="text-xs font-medium uppercase tracking-[0.15em] text-muted">
+                  {data ? formatDate(data.as_of) : "PERSONAL PERFORMANCE"}
                 </p>
-              )}
+                <h1 className="mt-2 text-3xl font-semibold tracking-tight">
+                  Overview
+                </h1>
+                <p className="mt-2 text-sm text-muted">
+                  Here's how your training is progressing.
+                </p>
+              </div>
 
-              <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                {metrics.map((metric) => (
-                  <MetricCard key={metric.label} {...metric} />
-                ))}
-              </section>
+              <span className="rounded-lg border border-border bg-surface px-4 py-2.5 text-xs text-muted">
+                Last 28 days
+              </span>
+            </div>
 
-              <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-                <div className="xl:col-span-2">
-                  <TrainingChart weeks={data.summary.weeks} />
-                </div>
-                <SportDistribution week={latestWeek} />
-              </section>
+            {loading && !data ? (
+              <div className="flex min-h-72 items-center justify-center gap-3 text-sm text-muted">
+                <RefreshCw size={18} className="animate-spin" />
+                Loading your training data...
+              </div>
+            ) : error && !data ? (
+              <div className="rounded-xl border border-red-400/30 bg-red-400/5 p-6">
+                <h2 className="font-semibold text-red-400">
+                  Unable to load dashboard
+                </h2>
+                <p className="mt-2 text-sm text-muted">{error}</p>
+                <button
+                  onClick={() => setRefreshKey((key) => key + 1)}
+                  className="mt-5 rounded-lg border border-border px-4 py-2 text-sm hover:bg-[#292E32]"
+                >
+                  Try again
+                </button>
+              </div>
+            ) : data ? (
+              <>
+                {error && (
+                  <p className="text-xs text-yellow-400">
+                    Refresh failed. Showing the last successfully loaded data.
+                  </p>
+                )}
 
-              <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-                <FitnessCard fitness={data.summary.fitness} />
-                <RecoveryCard recovery={data.summary.recovery} />
-                <ReadinessCard readiness={data.readiness} />
-              </section>
-            </>
-          ) : null}
+                <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  {metrics.map((metric) => (
+                    <MetricCard key={metric.label} {...metric} />
+                  ))}
+                </section>
 
-          <footer className="border-t border-border py-6 text-center text-xs text-muted">
-            TEMPO · PERSONAL PERFORMANCE TRACKING
-          </footer>
-        </div>
+                <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+                  <div className="xl:col-span-2">
+                    <TrainingChart weeks={data.summary.weeks} />
+                  </div>
+                  <SportDistribution week={latestWeek} />
+                </section>
+
+                <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+                  <FitnessCard fitness={data.summary.fitness} />
+                  <RecoveryCard recovery={data.summary.recovery} />
+                  <ReadinessCard readiness={data.readiness} />
+                </section>
+              </>
+            ) : null}
+
+            <footer className="border-t border-border py-6 text-center text-xs text-muted">
+              TEMPO · PERSONAL PERFORMANCE TRACKING
+            </footer>
+          </div>
+        )}
       </main>
     </div>
   );
 }
 
 export default App;
+

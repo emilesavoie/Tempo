@@ -1,6 +1,7 @@
 mod calendar;
 mod client;
 mod config;
+mod chat;
 mod models;
 mod planner;
 mod readiness;

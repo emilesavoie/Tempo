@@ -38,7 +38,7 @@ struct DashboardResponse {
     readiness: Readiness,
 }
 
-async fn health(_State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok".into() })
 }
 

@@ -21,7 +21,7 @@ import {
   Dumbbell,
 } from "lucide-react";
 
-import { IconAi } from "@tabler/icons-react/dist/esm/tabler-icons-react.mjs";
+import { IconAi } from "@tabler/icons-react"
 
 import "./index.css";
 import ChatInterface from "./chat/ChatInterface";

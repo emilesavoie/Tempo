@@ -1,20 +1,19 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, Method, StatusCode},
     routing::{get, post},
     Json, Router,
 };
 use chrono::{Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
-use tokio::try_join;
-use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::{
     client::IntervalsClient,
     chat::ChatHandler,
-    readiness::{self, Readiness, Thresholds},
+    readiness::{self, Readiness, Thresholds, Verdict},
     summary::{self, Summary},
     config::Config,
 };
@@ -45,7 +44,7 @@ struct DashboardResponse {
     readiness: Readiness,
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+async fn health(State(_state): State<Arc<AppState>>) -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok".into() })
 }
 
@@ -53,14 +52,33 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
 async fn handle_chat_stream(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatRequest>,
-) -> Result<axum::response::IntoResponse, (StatusCode, String)> {
+) -> String {
     // Try to load config for richer responses
-    let config = match Config::load("/home/user/Tempo/tricoach.toml") {
+    let config_path = PathBuf::from("/home/user/Tempo/tricoach.toml");
+    let config = match Config::load(&config_path) {
         Ok(c) => c,
-        Err(_) => Config::parse(&String::new()).unwrap_or_default(),
-    };
+        Err(_) => {
+            // Create default config if file doesn't exist
+            let cfg_str = r#"[race]
+name = "Tempo Race"
+date = "2027-07-25"
 
-    let chat_handler = ChatHandler::new(state.client.clone(), config);
+[[hours]]
+from = "2026-11-16"
+hours = 6.0
+"#;
+            Config::parse(cfg_str).unwrap_or_else(|e| {
+                eprintln!("Config parse error: {}", e);
+                Config::parse(r#"[race]
+name = "Tempo Race"
+date = "2027-07-25"
+[[hours]]
+from = "2026-11-16"
+hours = 6.0
+"#).unwrap()
+            })
+        }
+    };
 
     // Fetch dashboard data for context
     let as_of = Local::now().date_naive();
@@ -76,38 +94,53 @@ async fn handle_chat_stream(
                 &Thresholds::default(),
             );
 
-            let mut stream = chat_handler.handle_streaming(
+            // Create chat handler and get response
+            let chat_handler = ChatHandler::new(config);
+            
+            match chat_handler.handle_streaming(
                 request.query.clone(),
                 Some((summary, readiness)),
-            ).await?;
-
-            // Stream the response using SSE format
-            let body = axum::body::streaming(stream);
-            
-            Ok(axum::response::Response::builder()
-                .header("Content-Type", "text/event-stream")
-                .header("Cache-Control", "no-cache")
-                .header("Connection", "keep-alive")
-                .body(body)
-            )
+            ).await {
+                Ok(mut stream) => {
+                    // Collect all messages from the receiver using a blocking task
+                    let full_response = tokio::task::block_in_place(|| {
+                        let response = futures::executor::block_on(async move {
+                            let mut full_response = String::new();
+                            while let Some(chunk) = stream.recv().await {
+                                full_response.push_str(&chunk);
+                            }
+                            full_response
+                        });
+                        response
+                    });
+                    full_response
+                }
+                Err(e) => format!("Error: {}", e),
+            }
         }
         _ => {
             // No API access, use simplified handler
             let chat_handler = ChatHandler::without_api_access();
             
-            let mut stream = chat_handler.handle_streaming(
+            match chat_handler.handle_streaming(
                 request.query.clone(),
                 None,
-            ).await?;
-
-            let body = axum::body::streaming(stream);
-            
-            Ok(axum::response::Response::builder()
-                .header("Content-Type", "text/event-stream")
-                .header("Cache-Control", "no-cache")
-                .header("Connection", "keep-alive")
-                .body(body)
-            )
+            ).await {
+                Ok(mut stream) => {
+                    let full_response = tokio::task::block_in_place(|| {
+                        let response = futures::executor::block_on(async move {
+                            let mut full_response = String::new();
+                            while let Some(chunk) = stream.recv().await {
+                                full_response.push_str(&chunk);
+                            }
+                            full_response
+                        });
+                        response
+                    });
+                    full_response
+                }
+                Err(e) => format!("Error: {}", e),
+            }
         }
     }
 }
@@ -116,6 +149,8 @@ pub fn router(client: IntervalsClient) -> Router {
     let state = Arc::new(AppState { client });
 
     // CORS layer - allow all origins for local development
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+    
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::any())
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
@@ -147,7 +182,7 @@ async fn dashboard(
     // Fetch at least 28 days for readiness and recovery baselines.
     let oldest = as_of - Duration::days(days.max(28) - 1);
 
-    let (wellness, activities) = try_join!(
+    let (wellness, activities) = tokio::try_join!(
         state.client.wellness(oldest, as_of),
         state.client.activities(oldest, as_of),
     )

@@ -21,7 +21,7 @@ import {
   Dumbbell,
 } from "lucide-react";
 
-import Bot from "@tabler/icons-react/Bot";
+import { IconAi } from "@tabler/icons-react/dist/esm/tabler-icons-react.mjs";
 
 import "./index.css";
 import ChatInterface from "./chat/ChatInterface";
@@ -196,7 +196,7 @@ function Sidebar() {
     { label: "Activities", icon: Activity, active: false, id: "activities" },
     { label: "Analytics", icon: ChartNoAxesCombined, active: false, id: "analytics" },
     { label: "Training", icon: CalendarDays, active: false, id: "training" },
-    { label: "AI Coach", icon: Bot, active: false, id: "chat" },
+    { label: "AI Coach", icon: IconAi, active: false, id: "chat" },
   ];
 
   return (

@@ -1,5 +1,13 @@
-
 import { useEffect, useState } from "react";
+import { 
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+} from "recharts";
 
 import {
   Activity,
@@ -87,6 +95,15 @@ type DashboardData = {
     weeks: WeekSummary[];
   };
   readiness: Readiness;
+};
+
+// -----------------------------------------------------------------------------
+// Global active tab state
+// -----------------------------------------------------------------------------
+
+let currentActiveTab = "overview";
+const setActiveGlobalTab = (id: string) => {
+  currentActiveTab = id;
 };
 
 // -----------------------------------------------------------------------------
@@ -189,14 +206,12 @@ function getReadinessStyle(verdict: string) {
 // -----------------------------------------------------------------------------
 
 function Sidebar() {
-  const [activeTab, setActiveTab] = useState("overview");
-
   const navigation = [
-    { label: "Overview", icon: LayoutDashboard, active: true, id: "overview" },
-    { label: "Activities", icon: Activity, active: false, id: "activities" },
-    { label: "Analytics", icon: ChartNoAxesCombined, active: false, id: "analytics" },
-    { label: "Training", icon: CalendarDays, active: false, id: "training" },
-    { label: "AI Coach", icon: IconAi, active: false, id: "chat" },
+    { label: "Overview", icon: LayoutDashboard, id: "overview" },
+    { label: "Activities", icon: Activity, id: "activities" },
+    { label: "Analytics", icon: ChartNoAxesCombined, id: "analytics" },
+    { label: "Training", icon: CalendarDays, id: "training" },
+    { label: "AI Coach", icon: IconAi, id: "chat" },
   ];
 
   return (
@@ -217,9 +232,9 @@ function Sidebar() {
           {navigation.map((item) => (
             <button
               key={item.label}
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => setActiveGlobalTab(item.id)}
               className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm transition ${
-                item.active
+                currentActiveTab === item.id
                   ? "bg-[#292E32] font-medium text-accent"
                   : "text-[#A1A6A3] hover:bg-[#202427] hover:text-white"
               }`}
@@ -327,7 +342,7 @@ function TrainingChart({ weeks }: { weeks: WeekSummary[] }) {
                 axisLine={false}
                 tickLine={false}
                 tick={{ fill: "#929995", fontSize: 12 }}
-                tickFormatter={(value) => `${value}h`}
+                tickFormatter={(value: number) => `${value}h`}
                 width={35}
               />
               <Tooltip
@@ -338,8 +353,8 @@ function TrainingChart({ weeks }: { weeks: WeekSummary[] }) {
                   borderRadius: "8px",
                   color: "#F2F2EF",
                 }}
-                formatter={(value) => [
-                  `${Number(value).toFixed(1)} hours`,
+                                formatter={(value) => [
+                  `${Number(value ?? 0).toFixed(1)} hours`,
                   "Training",
                 ]}
               />
@@ -657,12 +672,12 @@ function App() {
         <header className="flex h-16 items-center justify-between border-b border-border px-6 lg:px-10">
           <span className="text-sm text-muted">
             Personal performance / 
-            {activeTab === "overview" && <span className="text-white">Overview</span>}
-            {activeTab === "chat" && <span className="text-white">AI Coach</span>}
-            {(activeTab === "activities" || activeTab === "analytics" || activeTab === "training") && <span className="text-white">{activeTab.charAt(0).toUpperCase() + activeTab.slice(1)}</span>}
+            {currentActiveTab === "overview" && <span className="text-white">Overview</span>}
+            {currentActiveTab === "chat" && <span className="text-white">AI Coach</span>}
+            {(currentActiveTab === "activities" || currentActiveTab === "analytics" || currentActiveTab === "training") && <span className="text-white">{currentActiveTab.charAt(0).toUpperCase() + currentActiveTab.slice(1)}</span>}
           </span>
 
-          {activeTab !== "chat" && (
+          {currentActiveTab !== "chat" && (
             <div className="flex items-center gap-4">
               <button
                 onClick={() => setRefreshKey((key) => key + 1)}
@@ -682,7 +697,7 @@ function App() {
           )}
         </header>
 
-        {activeTab === "chat" ? (
+        {currentActiveTab === "chat" ? (
           <ChatInterface />
         ) : (
           <div className="mx-auto max-w-[1500px] space-y-8 px-6 py-8 lg:px-10">
@@ -762,4 +777,3 @@ function App() {
 }
 
 export default App;
-

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { Send, Sparkles, User, Bot, Clock3, Zap, ShieldCheck } from "lucide-react";
+import { Send, Sparkles, User, Bot, Clock3 } from "lucide-react";
 
 // -----------------------------------------------------------------------------
 // Chat Message Types
@@ -10,10 +10,6 @@ interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   timestamp: Date;
-}
-
-interface ChatResponseStream {
-  [key: number]: string;
 }
 
 // -----------------------------------------------------------------------------
@@ -36,101 +32,12 @@ function ChatInterface() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputValue, setInputValue] = useState("");
   const [isTyping, setIsTyping] = useState(false);
-  const [responseStream, setResponseStream] = useState<ChatResponseStream>({});
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   // Auto-scroll to bottom when messages change
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
-
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  };
-
-  // Handle sending a message
-  const handleSendMessage = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inputValue.trim()) return;
-
-    const userMessage: ChatMessage = {
-      id: Date.now().toString(),
-      role: "user",
-      content: inputValue.trim(),
-      timestamp: new Date(),
-    };
-
-    setMessages((prev) => [...prev, userMessage]);
-    setInputValue("");
-    setIsTyping(true);
-    setResponseStream({});
-
-    // Simulate streaming response (in production, call the actual API)
-    try {
-      const response = await fetch("/api/chat/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: userMessage.content }),
-      });
-
-      if (!response.ok) {
-        throw new Error(`API request failed: ${response.status}`);
-      }
-
-      // Read the streaming response
-      let fullResponse = "";
-      
-      // For simplicity, read as text stream and chunk it
-      const reader = response.body?.getReader();
-      
-      if (reader) {
-        const decoder = new TextDecoder("utf-8");
-        let buffer = "";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          
-          buffer += decoder.decode(value, { stream: true });
-          // Simulate streaming by updating in small chunks
-          const chunkSize = 50;
-          for (let i = 0; i < buffer.length; i += chunkSize) {
-            if (i + chunkSize < buffer.length) {
-              setResponseStream((prev) => ({
-                ...prev,
-                [Date.now()]: prev[Date.now()] + buffer.slice(i, i + chunkSize),
-              }));
-            }
-          }
-          
-          // Clean up stream after completion
-          await new Promise(resolve => setTimeout(resolve, 100));
-        }
-      }
-
-      const assistantMessage: ChatMessage = {
-        id: (Date.now() + 1).toString(),
-        role: "assistant",
-        content: responseStream[Date.now()] || fullResponse,
-        timestamp: new Date(),
-      };
-
-      setMessages((prev) => [...prev, assistantMessage]);
-    } catch (error) {
-      console.error("Chat error:", error);
-      
-      const errorMessage: ChatMessage = {
-        id: (Date.now() + 1).toString(),
-        role: "assistant",
-        content: "I apologize, but I'm experiencing technical difficulties. Please try again or refresh the page.",
-        timestamp: new Date(),
-      };
-      setMessages((prev) => [...prev, errorMessage]);
-    } finally {
-      setIsTyping(false);
-      setResponseStream({});
-    }
-  };
 
   // Generate placeholder response when no API (fallback)
   const getPlaceholderResponse = (query: string): string => {

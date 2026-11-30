@@ -1,0 +1,28 @@
+version: '3.8'
+
+services:
+  tempo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: tempo-runtime
+    ports:
+      - "${BACKEND_PORT:-3000}:3000"
+      - "${FRONTEND_PORT:-8080}:8080"
+    # Mount .env file from host to container - this is read at runtime
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./dist:/app/dist:ro  # Also mount built frontend assets
+    environment:
+      - BACKEND_HOST=0.0.0.0
+      - BACKEND_PORT=3000
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  tempo-data:

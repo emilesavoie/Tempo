@@ -1,28 +1,79 @@
 #!/bin/bash
-# tempo-start - Start both backend and frontend servers
-# Usage: ./tempo-start.sh [env-file]
-# If no env file is provided, uses .env or falls back to defaults
+# tempo-start - Start Tempo deployment via Docker
+# Usage: ./tempo-start [options]
+#   Options:
+#     --env-file <file>   Use a specific .env file (default: .env in current dir)
+#     --build             Rebuild the Docker image before starting
+#     --foreground        Run in foreground mode (not daemonized)
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Load environment variables if available
-if [ -f ".env" ]; then
-    export $(cat .env | grep -v '^#' | xargs)
-    echo "✅ Loaded .env file"
-elif [ -f ".env.example" ]; then
-    echo "⚠️  No .env file found. Using defaults (set INTERVALS_API_KEY manually in backend if needed)"
+# Default values
+ENV_FILE="${ENV_FILE:-.env}"
+BUILD=0
+FOREGROUND=0
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --env-file)
+            ENV_FILE="$2"
+            shift 2
+            ;;
+        --build)
+            BUILD=1
+            shift
+            ;;
+        --foreground)
+            FOREGROUND=1
+            shift
+            ;;
+        *)
+            echo "Unknown option: $1"
+            echo "Usage: $0 [--env-file <file>] [--build] [--foreground]"
+            exit 1
+            ;;
+    esac
+done
+
+# Check if .env file exists (unless building from scratch)
+if [ $BUILD -eq 0 ] && [ ! -f "$ENV_FILE" ]; then
+    echo "⚠️  Warning: $ENV_FILE not found. Creating with defaults..."
+    cp .env.example "$ENV_FILE"
 fi
 
-# Check for intervals.icu API key
-if [ -z "$INTERVALS_API_KEY" ]; then
-    echo "❌ INTERVALS_API_KEY is not set. You must provide your intervals.icu API key."
-    echo "   Copy .env.example to .env and add your API key, or set the env var directly."
+# Check if Dockerfile exists
+if [ ! -f "Dockerfile" ]; then
+    echo "❌ Error: Dockerfile not found in $SCRIPT_DIR"
     exit 1
 fi
 
+# Check if docker-compose.yml exists
+if [ ! -f "docker-compose.yml" ]; then
+    echo "❌ Error: docker-compose.yml not found in $SCRIPT_DIR"
+    exit 1
+fi
+
+# Build the Docker image if requested
+if [ $BUILD -eq 1 ]; then
+    echo "📦 Building tempo Docker image..."
+    docker build -t tempo:latest .
+    echo "✅ Image built successfully."
+else
+    # Check if image already exists and is up-to-date
+    if ! docker images --format "{{.Repository}}:{{.Tag}}" | grep -q "tempo:latest"; then
+        echo "ℹ️  Docker image 'tempo:latest' not found. Building..."
+        docker build -t tempo:latest .
+        echo "✅ Image built successfully."
+    else
+        echo "✅ Using existing tempo:latest image."
+    fi
+fi
+
+# Start the container
 echo ""
 echo "🚀 Starting Tempo servers..."
 echo ""
@@ -31,57 +82,24 @@ echo "Dashboard endpoint: http://localhost:3000/api/dashboard"
 echo "Health check: http://localhost:3000/health"
 echo ""
 
-# Terminal 1: Backend API server (runs in background)
-export PATH="$HOME/.cargo/bin:$PATH"
-cd backend
-echo "📦 Starting backend server..."
-cargo run --bin tempo -- serve --host "${BACKEND_HOST:-127.0.0.1}" --port "${BACKEND_PORT:-3000}" &
-BACKEND_PID=$!
-cd ..
-echo "   Backend PID: $BACKEND_PID"
-
-# Wait a moment for backend to initialize
-sleep 2
-
-# Terminal 2: Frontend dev server
-FRONTEND_DIR="$SCRIPT_DIR/frontend"
-if [ -d "$FRONTEND_DIR/node_modules" ]; then
-    echo ""
-    echo "🎨 Starting frontend dev server..."
-    cd "$FRONTEND_DIR" && npm run dev -- --host 0.0.0.0 &
-    FRONTEND_PID=$!
-    cd "$SCRIPT_DIR"
-    echo "   Frontend PID: $FRONTEND_PID"
+# Determine the command to run
+if [ $FOREGROUND -eq 1 ]; then
+    echo "📋 Running in foreground mode..."
+    docker compose up
 else
+    echo "▶️  Running as daemon (background)..."
+    docker compose up -d --build
     echo ""
-    echo "⚠️  Running 'npm install' first..."
-    cd "$FRONTEND_DIR" && npm install && npm run dev -- --host 0.0.0.0 &
-    FRONTEND_PID=$!
-    cd "$SCRIPT_DIR"
-    echo "   Frontend PID: $FRONTEND_PID"
+    echo "=========================================="
+    echo "✅ Tempo is running!"
+    echo "=========================================="
 fi
 
+# Print additional helpful info
 echo ""
-echo "=========================================="
-echo "✅ Tempo is running!"
-echo "=========================================="
+echo "To view logs:"
+echo "  docker logs tempo"
 echo ""
-echo "Backend API:     http://localhost:3000"
-echo "Frontend UI:     http://localhost:5173"
+echo "To stop Tempo:"
+echo "  Ctrl+C (foreground) or: docker compose down"
 echo ""
-echo "To stop all servers, press Ctrl+C"
-echo "=========================================="
-
-# Function to clean up on exit
-cleanup() {
-    echo ""
-    echo "🛑 Stopping Tempo servers..."
-    kill $BACKEND_PID 2>/dev/null || true
-    kill $FRONTEND_PID 2>/dev/null || true
-    echo "✅ Servers stopped."
-}
-
-trap cleanup EXIT INT TERM
-
-# Keep the script running (will be interrupted by Ctrl+C)
-wait

@@ -1,0 +1,65 @@
+# Build artifacts
+target/
+*.deb
+*.so*
+*.a
+.rustc_info.json
+
+# Development dependencies
+node_modules/
+.npm/
+.nx/
+
+# Environment variables - use .env.* files instead
+.env
+.env.local
+.env.*.local
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+
+# Git
+.git/
+.gitignore
+
+# Docker related (except the Dockerfile itself)
+.docker/
+*.dockerignore
+
+# Test artifacts
+*/tests/coverage/
+
+# Logs and temporary files
+*.log
+tmp/
+temp/
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+.pycache/
+
+# Node build cache
+.cache/
+.dist/
+
+# OS specific
+.DS_Store
+.AppleDouble
+.LSOverride
+.History
+.Spotlight-V100
+.Trashes
+
+# Large binary artifacts
+*.tar.gz
+*.zip
+*.tgz

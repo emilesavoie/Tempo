@@ -98,13 +98,10 @@ type DashboardData = {
 };
 
 // -----------------------------------------------------------------------------
-// Global active tab state
+// Active tab state - managed by React (inside App component)
 // -----------------------------------------------------------------------------
 
-let currentActiveTab = "overview";
-const setActiveGlobalTab = (id: string) => {
-  currentActiveTab = id;
-};
+const [activeTab, setActiveTab] = useState<string>("overview");
 
 // -----------------------------------------------------------------------------
 // Helpers
@@ -232,9 +229,9 @@ function Sidebar() {
           {navigation.map((item) => (
             <button
               key={item.label}
-              onClick={() => setActiveGlobalTab(item.id)}
+              onClick={() => setActiveTab(item.id)}
               className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm transition ${
-                currentActiveTab === item.id
+                activeTab === item.id
                   ? "bg-[#292E32] font-medium text-accent"
                   : "text-[#A1A6A3] hover:bg-[#202427] hover:text-white"
               }`}
@@ -672,12 +669,12 @@ function App() {
         <header className="flex h-16 items-center justify-between border-b border-border px-6 lg:px-10">
           <span className="text-sm text-muted">
             Personal performance / 
-            {currentActiveTab === "overview" && <span className="text-white">Overview</span>}
-            {currentActiveTab === "chat" && <span className="text-white">AI Coach</span>}
-            {(currentActiveTab === "activities" || currentActiveTab === "analytics" || currentActiveTab === "training") && <span className="text-white">{currentActiveTab.charAt(0).toUpperCase() + currentActiveTab.slice(1)}</span>}
+            {activeTab === "overview" && <span className="text-white">Overview</span>}
+            {activeTab === "chat" && <span className="text-white">AI Coach</span>}
+            {(activeTab === "activities" || activeTab === "analytics" || activeTab === "training") && <span className="text-white">{activeTab.charAt(0).toUpperCase() + activeTab.slice(1)}</span>}
           </span>
 
-          {currentActiveTab !== "chat" && (
+          {activeTab !== "chat" && (
             <div className="flex items-center gap-4">
               <button
                 onClick={() => setRefreshKey((key) => key + 1)}
@@ -697,7 +694,7 @@ function App() {
           )}
         </header>
 
-        {currentActiveTab === "chat" ? (
+        {activeTab === "chat" ? (
           <ChatInterface />
         ) : (
           <div className="mx-auto max-w-[1500px] space-y-8 px-6 py-8 lg:px-10">

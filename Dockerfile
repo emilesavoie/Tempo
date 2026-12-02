@@ -1,111 +1,121 @@
+# syntax=docker/dockerfile:1.4
 # =============================================================================
 # Multi-stage Dockerfile for Tempo - Triathlon Training Dashboard
 # =============================================================================
 # This image contains:
 #   - Built Rust backend binary (tempo)
 #   - Built frontend static assets
-#   - All production dependencies
+#   - Minimal runtime dependencies
 #
 # Usage:
 #   docker build -t tempo:latest .
-#   docker run -p 3000:3000 -p 8080:8080 -v $(pwd):/app tempo
-#   docker run -p 3000:3000 -p 8080:8080 --env-file=.env tempo
+#   docker run -p 3000:3000 -p 8080:8080 \
+#       --env-file=.env \
+#       -v $(pwd)/tricoach.toml:/app/tricoach.toml \
+#       tempo:latest
+#
+# Do NOT mount the whole project over /app: it would hide the binary in
+# /app/bin and the frontend in /app/dist.
 # =============================================================================
 
-# Stage 1: Build Rust backend binary with minimal dependencies
-FROM rust:1.81-bookworm AS rust-builder
+# -----------------------------------------------------------------------------
+# Stage 1: Rust backend
+# -----------------------------------------------------------------------------
+# Bump this tag if cargo complains about the lockfile version or a crate's
+# minimum Rust version.
+FROM rust:1-bookworm AS rust-builder
 
-WORKDIR /build
+WORKDIR /build/backend
 
-# Copy and build the backend
-COPY backend/Cargo.toml Cargo.lock ./backend/
-COPY backend/src ./backend/src/
-RUN --mount=type=cache,target=/root/.cargo \
-    cd backend && \
+# Copy manifests and sources. Cargo.lock lives in backend/, not the repo root.
+COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/src ./src/
+
+# Cache the crate registry and git checkouts between builds. target/ is
+# deliberately not a cache mount so the binary stays in the image layer
+# and can be copied out in the next stage.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --release --bin tempo
 
-# Stage 2: Build frontend static assets
+# -----------------------------------------------------------------------------
+# Stage 2: Frontend static assets
+# -----------------------------------------------------------------------------
 FROM node:20-bookworm AS frontend-builder
 
 WORKDIR /build/frontend
 
-# Copy package files first for better caching
-COPY frontend/package*.json ./
-
-# Install dependencies (this is where @tabler/icons-react, etc. are installed)
+# Install dependencies first for better layer caching
+COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
-# Copy the actual source code
+# Copy the source and build (node_modules is excluded via .dockerignore)
 COPY frontend/ ./
-
-# Build frontend production assets
 RUN npm run build
 
-# Stage 3: Final runtime image with all components
+# -----------------------------------------------------------------------------
+# Stage 3: Runtime image
+# -----------------------------------------------------------------------------
 FROM debian:bookworm-slim AS tempo-runtime
 
-# Install curl for health checks and python3 for simple static file serving
+# curl for the health check, python3 to serve the static frontend
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         curl \
         ca-certificates \
-        python3-minimal \
-        && rm -rf /var/lib/apt/lists/*
+        python3 \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Copy built backend binary from rust-builder stage
+# Backend binary and frontend assets from the builder stages
 COPY --from=rust-builder /build/backend/target/release/tempo ./bin/tempo
-
-# Copy built frontend assets from frontend-builder stage
 COPY --from=frontend-builder /build/frontend/dist ./dist
 
-# Copy configuration files (these are templates, user provides .env at runtime)
+# Config templates only. Real config (.env, tricoach.toml) is provided at
+# runtime via --env-file and a bind mount, so secrets never end up in the image.
 COPY .env.example /app/.env.example
-COPY tricoach.toml /app/tricoach.toml 2>/dev/null || true
 COPY tricoach.example.toml /app/tricoach.example.toml
 
-# Create a startup script that launches both backend and frontend
-RUN << 'EOF' > /usr/local/bin/run-tempo.sh && chmod +x /usr/local/bin/run-tempo.sh
+# Startup script: runs the API and the static file server together
+COPY <<'EOF' /usr/local/bin/run-tempo.sh
 #!/bin/bash
 set -e
 
-# Export environment variables from .env file if it exists
+# Load /app/.env if it was mounted into the container
 if [ -f /app/.env ]; then
     set -a
-    source /app/.env
+    . /app/.env
     set +a
 fi
 
-# Also check for .env in current working directory (for docker run --env-file usage)
-if [ -f .env ]; then
-    # Export variables from this .env file if not already loaded
-    grep -v '^#' .env | xargs -0 env 2>/dev/null || true
-fi
+BACKEND_PORT="${BACKEND_PORT:-3000}"
+FRONTEND_PORT="${FRONTEND_PORT:-8080}"
 
-# Run backend API server in background
-./bin/tempo serve --host "${BACKEND_HOST:-0.0.0.0}" --port "${BACKEND_PORT:-3000}" &
+# Backend API
+/app/bin/tempo serve --host 0.0.0.0 --port "$BACKEND_PORT" &
 BACKEND_PID=$!
+echo "Backend running on port $BACKEND_PORT (PID: $BACKEND_PID)"
 
-echo "Backend running on port ${BACKEND_PORT:-3000} (PID: $BACKEND_PID)"
-
-# Wait a moment for backend to be ready
-sleep 2
-
-# Serve frontend static files using python
-python3 -m http.server "${FRONTEND_PORT:-8080}" --directory /app/dist &
+# Frontend static files
+python3 -m http.server "$FRONTEND_PORT" --directory /app/dist &
 FRONTEND_PID=$!
+echo "Frontend served on port $FRONTEND_PORT (PID: $FRONTEND_PID)"
 
-echo "Frontend served on port ${FRONTEND_PORT:-8080} (PID: $FRONTEND_PID)"
+# Stop both processes on shutdown
+trap 'kill $BACKEND_PID $FRONTEND_PID 2>/dev/null; exit' INT TERM
 
-# Keep running until interrupted
-trap "kill $BACKEND_PID 2>/dev/null; kill $FRONTEND_PID 2>/dev/null; exit" EXIT INT TERM
-wait
+# Exit (so Docker can restart the container) as soon as either process dies
+wait -n
+kill $BACKEND_PID $FRONTEND_PID 2>/dev/null || true
+exit 1
 EOF
+
+RUN chmod +x /usr/local/bin/run-tempo.sh
 
 EXPOSE 3000 8080
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
     CMD curl -f http://localhost:3000/health || exit 1
 
 CMD ["/usr/local/bin/run-tempo.sh"]

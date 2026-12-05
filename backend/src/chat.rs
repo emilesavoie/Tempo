@@ -112,12 +112,14 @@ impl ChatHandler {
             }],
             "generationConfig": {
                 "temperature": 0.7,
-                "maxOutputTokens": 1024
+                // Thinking models bill their reasoning against this budget, so a
+                // small value cuts the visible answer off mid-sentence.
+                "maxOutputTokens": 8192
             }
         });
 
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(120))
             .build()
             .context("could not build the HTTP client")?;
 
@@ -145,20 +147,7 @@ impl ChatHandler {
         let parsed: GeminiResponse =
             serde_json::from_str(&text).context("Gemini returned an unexpected response shape")?;
 
-        parsed
-            .candidates
-            .and_then(|candidates| candidates.into_iter().next())
-            .and_then(|candidate| candidate.content)
-            .and_then(|content| content.parts)
-            .map(|parts| {
-                parts
-                    .into_iter()
-                    .filter_map(|part| part.text)
-                    .collect::<Vec<_>>()
-                    .join("")
-            })
-            .filter(|answer| !answer.trim().is_empty())
-            .ok_or_else(|| anyhow!("Gemini returned no text (the prompt may have been blocked)"))
+        extract_answer(parsed)
     }
 
     fn build_system_prompt(
@@ -232,9 +221,14 @@ impl ChatHandler {
              The recent workouts above were already fetched from intervals.icu. Analyse \
              those sessions directly instead of asking the athlete for duration, distance, \
              load, power, pace or heart rate that is listed. Ask only for what is genuinely \
-             missing, such as how the session felt or what they wanted from it. Use the \
-             provided context when available. Be concise but helpful. Keep answers in plain \
-             text (no markdown tables)."
+             missing, such as how the session felt or what they wanted from it. The first \
+             entry is the athlete's most recent workout: when the athlete asks about \
+             \"my last workout\" (or the last ride, run, ...), analyse that entry. If it \
+             has few or no metrics - a manually logged session, for example - say what is \
+             known about it and ask for the missing specifics, but never push the athlete \
+             to an older session or quietly analyse an older one instead. Use the provided \
+             context when available. Be concise but helpful. Keep answers in plain text \
+             (no markdown tables)."
         )
     }
 }
@@ -254,7 +248,8 @@ fn format_recent_activities(activities: &[Activity]) -> String {
     recent.sort_by(|a, b| b.start_date_local.cmp(&a.start_date_local));
     recent.truncate(MAX_RECENT_ACTIVITIES);
 
-    let mut text = String::from("Recent workouts, newest first:");
+    let mut text =
+        String::from("Recent workouts, newest first (the first entry is the last workout):");
     for activity in recent {
         text.push_str("\n- ");
         text.push_str(&describe_activity(activity));
@@ -312,10 +307,47 @@ fn describe_activity(activity: &Activity) -> String {
     }
 
     if details.is_empty() {
-        header
+        // Keep the entry so it still counts as the athlete's latest session;
+        // the model is told not to skip over it.
+        format!("{header}: no metrics recorded (manually logged or unrecorded session)")
     } else {
         format!("{header}: {}", details.join(", "))
     }
+}
+
+/// Text out of a Gemini reply. A reply stopped by the output token limit is
+/// flagged, because it otherwise reads as the model simply going quiet.
+fn extract_answer(parsed: GeminiResponse) -> Result<String> {
+    let candidate = parsed
+        .candidates
+        .and_then(|candidates| candidates.into_iter().next())
+        .ok_or_else(|| anyhow!("Gemini returned no candidates (the prompt may have been blocked)"))?;
+
+    let truncated = candidate.finish_reason.as_deref() == Some("MAX_TOKENS");
+    let mut answer = candidate
+        .content
+        .and_then(|content| content.parts)
+        .map(|parts| {
+            parts
+                .into_iter()
+                .filter_map(|part| part.text)
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+
+    if answer.trim().is_empty() {
+        return Err(anyhow!(
+            "Gemini returned no text (the prompt may have been blocked)"
+        ));
+    }
+    if truncated {
+        answer.push_str(
+            "\n\n[The reply hit the output token limit and was cut off. \
+             Ask for a shorter answer if you need the rest.]",
+        );
+    }
+    Ok(answer)
 }
 
 /// `seconds` as `m:ss`, used for run and swim pace.
@@ -340,6 +372,8 @@ struct GeminiResponse {
 #[derive(Deserialize)]
 struct Candidate {
     content: Option<GeminiContent>,
+    #[serde(rename = "finishReason")]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -429,6 +463,74 @@ mod tests {
             average_speed: None,
             intensity_pct: None,
         };
-        assert_eq!(describe_activity(&bare), "unknown date activity");
+        assert_eq!(
+            describe_activity(&bare),
+            "unknown date activity: no metrics recorded (manually logged or unrecorded session)"
+        );
+    }
+
+    #[test]
+    fn manual_entry_without_metrics_is_kept_and_labelled() {
+        let mut manual = activity("2026-12-04T18:00:00", "Evening strength", "Workout");
+        manual.moving_time = None;
+        manual.distance = None;
+        manual.icu_training_load = None;
+        manual.average_watts = None;
+        manual.normalized_watts = None;
+        manual.average_heartrate = None;
+        manual.average_speed = None;
+        manual.intensity_pct = None;
+
+        let line = describe_activity(&manual);
+        assert!(line.starts_with("2026-12-04 workout \"Evening strength\""), "{line}");
+        assert!(line.contains("no metrics recorded"), "{line}");
+    }
+
+    #[test]
+    fn the_workout_list_says_which_entry_is_the_latest() {
+        let activities = vec![
+            activity("2026-12-03T07:00:00", "Sherbrooke Running", "Run"),
+            activity("2026-12-04T18:00:00", "Evening strength", "Workout"),
+        ];
+        let text = format_recent_activities(&activities);
+        assert!(text.contains("the first entry is the last workout"), "{text}");
+        assert!(text.lines().nth(1).unwrap().contains("2026-12-04"), "{text}");
+    }
+
+    #[test]
+    fn truncated_replies_are_flagged_as_cut_off() {
+        let parsed: GeminiResponse = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"text":"Workout Breakdown:"}]},"finishReason":"MAX_TOKENS"}]}"#,
+        )
+        .unwrap();
+        let answer = extract_answer(parsed).unwrap();
+        assert!(answer.starts_with("Workout Breakdown:"), "{answer}");
+        assert!(answer.contains("token limit"), "{answer}");
+    }
+
+    #[test]
+    fn complete_replies_are_returned_unchanged() {
+        let parsed: GeminiResponse = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"text":"Nice ride."}]},"finishReason":"STOP"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_answer(parsed).unwrap(), "Nice ride.");
+    }
+
+    #[test]
+    fn the_prompt_points_at_the_newest_workout() {
+        let handler = ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+        };
+        let activities = vec![activity(
+            "2026-12-03T07:00:00",
+            "Sherbrooke Running",
+            "Run",
+        )];
+        let prompt = handler.build_system_prompt(None, &activities);
+        assert!(prompt.contains("most recent workout"), "{prompt}");
+        assert!(prompt.contains("never push the athlete"), "{prompt}");
     }
 }

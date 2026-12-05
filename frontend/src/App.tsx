@@ -159,23 +159,44 @@ function formatWeek(date: string): string {
   });
 }
 
-function getLatestWeek(weeks: WeekSummary[]): WeekSummary | undefined {
-  return weeks.length > 0 ? weeks[weeks.length - 1] : undefined;
+type SportKey = keyof typeof sportConfig;
+
+function emptySportStats(): SportStats {
+  return { sessions: 0, hours: 0, load: 0, distance_km: 0 };
 }
 
-function getSportTotals(week: WeekSummary | undefined) {
-  if (!week) return [];
+/** Totals per sport across every week in the loaded window, not just the latest
+ * week, so a sport stays visible when the current week has no session of it. */
+function totalBySport(weeks: WeekSummary[]): Record<SportKey, SportStats> {
+  const totals: Record<SportKey, SportStats> = {
+    bike: emptySportStats(),
+    run: emptySportStats(),
+    swim: emptySportStats(),
+    other: emptySportStats(),
+  };
 
-  return (Object.keys(sportConfig) as Array<keyof typeof sportConfig>)
-    .map((key) => {
+  for (const week of weeks) {
+    for (const key of Object.keys(totals) as SportKey[]) {
       const stats = week.by_sport[key];
+      if (!stats) continue;
 
-      return {
-        key,
-        ...sportConfig[key],
-        hours: stats?.hours ?? 0,
-      };
-    })
+      totals[key].sessions += stats.sessions;
+      totals[key].hours += stats.hours;
+      totals[key].load += stats.load;
+      totals[key].distance_km += stats.distance_km;
+    }
+  }
+
+  return totals;
+}
+
+function getSportTotals(totals: Record<SportKey, SportStats>) {
+  return (Object.keys(sportConfig) as SportKey[])
+    .map((key) => ({
+      key,
+      ...sportConfig[key],
+      hours: totals[key].hours,
+    }))
     .filter((sport) => sport.hours > 0);
 }
 
@@ -390,15 +411,15 @@ function TrainingChart({ weeks }: { weeks: WeekSummary[] }) {
   );
 }
 
-function SportDistribution({ week }: { week?: WeekSummary }) {
-  const sports = getSportTotals(week);
+function SportDistribution({ totals }: { totals: Record<SportKey, SportStats> }) {
+  const sports = getSportTotals(totals);
   const totalHours = sports.reduce((sum, sport) => sum + sport.hours, 0);
 
   return (
     <section className="rounded-xl border border-border bg-surface p-5">
       <h2 className="font-semibold">Sport distribution</h2>
       <p className="mt-1 text-sm text-muted">
-        {week ? `Training time · Week of ${formatWeek(week.week_start)}` : "Training time by activity"}
+        Training time · last 28 days
       </p>
 
       {sports.length > 0 ? (
@@ -627,45 +648,41 @@ function App() {
     return () => controller.abort();
   }, [refreshKey]);
 
-  const latestWeek = data ? getLatestWeek(data.summary.weeks) : undefined;
-
-  const totalSessions = latestWeek
-    ? Object.values(latestWeek.by_sport).reduce(
-        (sum, sport) => sum + (sport?.sessions ?? 0),
-        0,
-      )
-    : 0;
-
-  const totalDistance = latestWeek
-    ? Object.values(latestWeek.by_sport).reduce(
-        (sum, sport) => sum + (sport?.distance_km ?? 0),
-        0,
-      )
-    : 0;
+  const weeks = data?.summary.weeks ?? [];
+  const sportTotals = totalBySport(weeks);
+  const windowStats = Object.values(sportTotals).reduce(
+    (totals, sport) => ({
+      sessions: totals.sessions + sport.sessions,
+      hours: totals.hours + sport.hours,
+      load: totals.load + sport.load,
+      distance_km: totals.distance_km + sport.distance_km,
+    }),
+    emptySportStats(),
+  );
 
   const metrics = [
     {
       label: "Training time",
-      value: latestWeek ? formatHours(latestWeek.total_hours) : "—",
-      description: "Latest week",
+      value: data ? formatHours(windowStats.hours) : "—",
+      description: "Last 28 days",
       icon: Clock3,
     },
     {
       label: "Activities",
-      value: latestWeek ? String(totalSessions) : "—",
-      description: "Completed sessions · latest week",
+      value: data ? String(windowStats.sessions) : "—",
+      description: "Completed sessions · last 28 days",
       icon: Activity,
     },
     {
       label: "Distance",
-      value: latestWeek ? formatDistance(totalDistance) : "—",
-      description: "Latest week",
+      value: data ? formatDistance(windowStats.distance_km) : "—",
+      description: "Last 28 days",
       icon: Route,
     },
     {
       label: "Training load",
-      value: latestWeek ? String(Math.round(latestWeek.total_load)) : "—",
-      description: "Weekly load",
+      value: data ? String(Math.round(windowStats.load)) : "—",
+      description: "Last 28 days",
       icon: ChartNoAxesCombined,
     },
   ];
@@ -764,7 +781,7 @@ function App() {
                   <div className="xl:col-span-2">
                     <TrainingChart weeks={data.summary.weeks} />
                   </div>
-                  <SportDistribution week={latestWeek} />
+                  <SportDistribution totals={sportTotals} />
                 </section>
 
                 <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">

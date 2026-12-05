@@ -4,10 +4,12 @@
 //! It can optionally enrich responses with intervals.icu data.
 
 use anyhow::Result;
+use chrono::Local;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::config::Config;
+use crate::planner;
 use crate::readiness::{Readiness, Verdict};
 use crate::summary::Summary;
 
@@ -33,24 +35,13 @@ impl Serialize for ChatMessage {
 
 /// Simple streaming chat handler using SSE format
 pub struct ChatHandler {
-    config: Config,
+    /// `None` until a race and hours schedule have been configured. Nothing is
+    /// assumed in that case; the model is told not to invent a race or volume.
+    config: Option<Config>,
 }
 
 impl ChatHandler {
-    pub fn new(config: Config) -> Self {
-        Self { config }
-    }
-
-    pub fn without_api_access() -> Self {
-        // Create a minimal default config for when API key is not available
-        let cfg_str = r#"[race]
-name = "Tempo Race"
-date = "2027-07-25"
-[[hours]]
-from = "2026-11-16"
-hours = 6.0
-"#;
-        let config = Config::parse(cfg_str).unwrap();
+    pub fn new(config: Option<Config>) -> Self {
         Self { config }
     }
 
@@ -87,6 +78,24 @@ hours = 6.0
         &self,
         dashboard_data: Option<(Summary, Readiness)>,
     ) -> Result<String> {
+        let training = match &self.config {
+            Some(cfg) => {
+                let plan = planner::build_plan(cfg, Local::now().date_naive());
+                match plan.weeks.first() {
+                    Some(week) => format!(
+                        "Race: {} on {}. Current phase: {} (target {:.1} h this week).",
+                        cfg.race.name, cfg.race.date, week.phase, week.target_hours
+                    ),
+                    None => format!(
+                        "Race: {} on {}. The race date has passed; no plan is scheduled.",
+                        cfg.race.name, cfg.race.date
+                    ),
+                }
+            }
+            None => "No training config has been set up yet; do not assume a race date or weekly hours."
+                .to_string(),
+        };
+
         let data = match &dashboard_data {
             Some((summary, readiness)) => {
                 let fitness = summary.fitness.as_ref().map(|f| format!(
@@ -121,8 +130,7 @@ hours = 6.0
         };
 
         Ok(format!(
-            "You are Tempo AI - a triathlon training coach assistant.\n{}\n\nYour role:\n- Analyze workouts and suggest improvements\n- Create training plans based on phases (base, build, peak, taper)\n- Provide feedback on intensity, volume, and recovery\n- Suggest adjustments based on readiness signals\n\nUse the provided context when available. Be concise but helpful.",
-            data
+            "You are Tempo AI - a triathlon training coach assistant.\n{training}\n{data}\n\nYour role:\n- Analyze workouts and suggest improvements\n- Create training plans based on phases (base, build, peak, taper)\n- Provide feedback on intensity, volume, and recovery\n- Suggest adjustments based on readiness signals\n\nUse the provided context when available. Be concise but helpful."
         ))
     }
 

@@ -9,6 +9,7 @@ use axum::{
 };
 use chrono::{Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 
 use crate::{
     client::IntervalsClient,
@@ -25,6 +26,10 @@ struct HealthResponse {
 
 struct AppState {
     client: IntervalsClient,
+    /// Loaded once at startup and updated by `PUT /api/config`.
+    config: RwLock<Option<Config>>,
+    /// Where `PUT /api/config` writes changes.
+    config_path: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -48,44 +53,23 @@ async fn health(State(_state): State<Arc<AppState>>) -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok".into() })
 }
 
-/// Handle streaming chat requests with SSE format
+/// Handle chat requests. The response is currently returned in one piece; the
+/// route becomes real SSE once an LLM provider is wired in.
 async fn handle_chat_stream(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatRequest>,
 ) -> String {
-    // Try to load config for richer responses
-    let config_path = PathBuf::from("/home/user/Tempo/tricoach.toml");
-    let config = match Config::load(&config_path) {
-        Ok(c) => c,
-        Err(_) => {
-            // Create default config if file doesn't exist
-            let cfg_str = r#"[race]
-name = "Tempo Race"
-date = "2027-07-25"
-
-[[hours]]
-from = "2026-11-16"
-hours = 6.0
-"#;
-            Config::parse(cfg_str).unwrap_or_else(|e| {
-                eprintln!("Config parse error: {}", e);
-                Config::parse(r#"[race]
-name = "Tempo Race"
-date = "2027-07-25"
-[[hours]]
-from = "2026-11-16"
-hours = 6.0
-"#).unwrap()
-            })
-        }
-    };
+    let config = state.config.read().await.clone();
 
     // Fetch dashboard data for context
     let as_of = Local::now().date_naive();
     let oldest = as_of - Duration::days(28);
-    
-    match (state.client.wellness(oldest, as_of).await, state.client.activities(oldest, as_of).await) {
-        (Ok(wellness), Ok(activities)) => {
+
+    let dashboard_data = match tokio::try_join!(
+        state.client.wellness(oldest, as_of),
+        state.client.activities(oldest, as_of),
+    ) {
+        Ok((wellness, activities)) => {
             let summary = summary::build(as_of, 28, &wellness, &activities);
             let readiness = readiness::assess(
                 as_of,
@@ -93,72 +77,85 @@ hours = 6.0
                 summary.fitness.as_ref(),
                 &Thresholds::default(),
             );
+            Some((summary, readiness))
+        }
+        Err(err) => {
+            eprintln!("chat context unavailable: {err}");
+            None
+        }
+    };
 
-            // Create chat handler and get response
-            let chat_handler = ChatHandler::new(config);
-            
-            match chat_handler.handle_streaming(
-                request.query.clone(),
-                Some((summary, readiness)),
-            ).await {
-                Ok(mut stream) => {
-                    // Collect all messages from the receiver using a blocking task
-                    let full_response = tokio::task::block_in_place(|| {
-                        let response = futures::executor::block_on(async move {
-                            let mut full_response = String::new();
-                            while let Some(chunk) = stream.recv().await {
-                                full_response.push_str(&chunk);
-                            }
-                            full_response
-                        });
-                        response
-                    });
-                    full_response
-                }
-                Err(e) => format!("Error: {}", e),
+    let chat_handler = ChatHandler::new(config);
+    match chat_handler
+        .handle_streaming(request.query, dashboard_data)
+        .await
+    {
+        Ok(mut stream) => {
+            let mut full_response = String::new();
+            while let Some(chunk) = stream.recv().await {
+                full_response.push_str(&chunk);
             }
+            full_response
         }
-        _ => {
-            // No API access, use simplified handler
-            let chat_handler = ChatHandler::without_api_access();
-            
-            match chat_handler.handle_streaming(
-                request.query.clone(),
-                None,
-            ).await {
-                Ok(mut stream) => {
-                    let full_response = tokio::task::block_in_place(|| {
-                        let response = futures::executor::block_on(async move {
-                            let mut full_response = String::new();
-                            while let Some(chunk) = stream.recv().await {
-                                full_response.push_str(&chunk);
-                            }
-                            full_response
-                        });
-                        response
-                    });
-                    full_response
-                }
-                Err(e) => format!("Error: {}", e),
-            }
-        }
+        Err(e) => format!("Error: {e}"),
     }
 }
 
-pub fn router(client: IntervalsClient) -> Router {
-    let state = Arc::new(AppState { client });
+/// Returns the current training config, or `null` if none has been set up.
+async fn get_config(State(state): State<Arc<AppState>>) -> Json<Option<Config>> {
+    Json(state.config.read().await.clone())
+}
+
+/// Replaces the training config and persists it to the config file.
+async fn put_config(
+    State(state): State<Arc<AppState>>,
+    Json(mut config): Json<Config>,
+) -> Result<Json<Config>, (StatusCode, String)> {
+    config.hours.sort_by_key(|h| h.from);
+    config.rhythm.sort_by_key(|r| r.from);
+    config
+        .validate()
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+
+    let text = config
+        .to_toml()
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    tokio::fs::write(&state.config_path, text)
+        .await
+        .map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to write {}: {err}", state.config_path.display()),
+            )
+        })?;
+
+    *state.config.write().await = Some(config.clone());
+    Ok(Json(config))
+}
+
+pub fn router(
+    client: IntervalsClient,
+    config_path: PathBuf,
+    config: Option<Config>,
+) -> Router {
+    let state = Arc::new(AppState {
+        client,
+        config: RwLock::new(config),
+        config_path,
+    });
 
     // CORS layer - allow all origins for local development
     use tower_http::cors::{AllowOrigin, CorsLayer};
-    
+
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::any())
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT, header::ORIGIN]);
 
     Router::new()
         .route("/health", get(health))
         .route("/api/dashboard", get(dashboard))
+        .route("/api/config", get(get_config).put(put_config))
         .route("/api/chat/stream", post(handle_chat_stream))
         .layer(cors)
         .with_state(state)

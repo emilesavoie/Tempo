@@ -70,6 +70,10 @@ enum Command {
         /// Port to listen on
         #[arg(long, default_value_t = 3000)]
         port: u16,
+
+        /// Path to the training config. It is created when the frontend saves settings.
+        #[arg(long, default_value = "tricoach.toml")]
+        config: PathBuf,
     },
 }
 
@@ -85,7 +89,11 @@ async fn main() -> Result<()> {
             keep,
             cleanup,
         } => run_write_test(send, keep, cleanup).await,
-        Command::Serve { host, port } => run_server(&host, port).await,
+        Command::Serve {
+            host,
+            port,
+            config,
+        } => run_server(&host, port, &config).await,
     }
 }
 
@@ -200,9 +208,22 @@ async fn run_write_test(send: bool, keep: bool, cleanup: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_server(host: &str, port: u16) -> Result<()> {
+async fn run_server(host: &str, port: u16, config_path: &std::path::Path) -> Result<()> {
     let client = client_from_env()?;
-    let app = api::router(client);
+
+    // Config is optional: the dashboard works without it. The chat is told not
+    // to assume a race or weekly volume until settings are saved.
+    let config = if config_path.exists() {
+        Some(config::Config::load(config_path)?)
+    } else {
+        println!(
+            "No config at {}. Plan settings stay unavailable until one is saved.",
+            config_path.display()
+        );
+        None
+    };
+
+    let app = api::router(client, config_path.to_path_buf(), config);
 
     let address = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&address)

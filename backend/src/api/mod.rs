@@ -65,7 +65,7 @@ async fn handle_chat_stream(
     let as_of = Local::now().date_naive();
     let oldest = as_of - Duration::days(28);
 
-    let dashboard_data = match tokio::try_join!(
+    let (dashboard_data, activities) = match tokio::try_join!(
         state.client.wellness(oldest, as_of),
         state.client.activities(oldest, as_of),
     ) {
@@ -77,17 +77,17 @@ async fn handle_chat_stream(
                 summary.fitness.as_ref(),
                 &Thresholds::default(),
             );
-            Some((summary, readiness))
+            (Some((summary, readiness)), activities)
         }
         Err(err) => {
             eprintln!("chat context unavailable: {err}");
-            None
+            (None, Vec::new())
         }
     };
 
     let chat_handler = ChatHandler::new(config);
     match chat_handler
-        .handle_streaming(request.query, dashboard_data)
+        .handle_streaming(request.query, dashboard_data, &activities)
         .await
     {
         Ok(mut stream) => {

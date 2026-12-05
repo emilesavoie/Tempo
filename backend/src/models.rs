@@ -43,4 +43,18 @@ pub struct Activity {
     /// Metres.
     pub distance: Option<f64>,
     pub icu_training_load: Option<f64>,
+    /// Average power in watts (bike, rowing, sometimes run).
+    #[serde(alias = "icu_average_watts")]
+    pub average_watts: Option<f64>,
+    /// Normalized (weighted average) power in watts.
+    #[serde(rename = "weighted_avg_watts", alias = "icu_weighted_avg_watts")]
+    pub normalized_watts: Option<f64>,
+    /// Average heart rate in bpm.
+    #[serde(rename = "average_heartrate", alias = "icu_average_hr")]
+    pub average_heartrate: Option<f64>,
+    /// Average speed in metres per second; derived from it for run/swim pace.
+    pub average_speed: Option<f64>,
+    /// Intensity as a percentage of FTP: `82.0` is IF 0.82.
+    #[serde(rename = "icu_intensity")]
+    pub intensity_pct: Option<f64>,
 }

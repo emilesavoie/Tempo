@@ -175,7 +175,12 @@ answer as one text body (the route name is historical; it is not SSE). Without
 a key the reply explains how to configure one.
 
 The prompt includes the configured race, current phase and target hours, plus
-recent fitness, weekly volume and readiness when available.
+recent fitness (CTL / ATL / TSB), weekly volume, the readiness verdict and the
+ten most recent workouts: date, sport, name, duration, distance, load, power or
+normalized power, intensity factor, heart rate, and run/swim pace. The model is
+instructed to analyse those numbers directly instead of asking for them. Chats
+are single-turn: each question is answered from a fresh 28-day fetch, with no
+memory of earlier messages and no writes to your intervals.icu calendar.
 
 ## CLI
 

@@ -316,6 +316,11 @@ mod tests {
             moving_time: Some(secs),
             distance: Some(metres),
             icu_training_load: Some(load),
+            average_watts: None,
+            normalized_watts: None,
+            average_heartrate: None,
+            average_speed: None,
+            intensity_pct: None,
         }
     }
 

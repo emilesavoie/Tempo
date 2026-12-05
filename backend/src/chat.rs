@@ -14,6 +14,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::config::Config;
+use crate::models::Activity;
 use crate::planner;
 use crate::readiness::{Readiness, Verdict};
 use crate::summary::Summary;
@@ -57,9 +58,10 @@ impl ChatHandler {
         &self,
         user_query: String,
         dashboard_data: Option<(Summary, Readiness)>,
+        activities: &[Activity],
     ) -> Result<mpsc::Receiver<String>> {
         let (tx, rx) = mpsc::channel::<String>(32);
-        let system_prompt = self.build_system_prompt(dashboard_data);
+        let system_prompt = self.build_system_prompt(dashboard_data, activities);
 
         let reply = match &self.api_key {
             Some(api_key) => match self
@@ -159,7 +161,11 @@ impl ChatHandler {
             .ok_or_else(|| anyhow!("Gemini returned no text (the prompt may have been blocked)"))
     }
 
-    fn build_system_prompt(&self, dashboard_data: Option<(Summary, Readiness)>) -> String {
+    fn build_system_prompt(
+        &self,
+        dashboard_data: Option<(Summary, Readiness)>,
+        activities: &[Activity],
+    ) -> String {
         let training = match &self.config {
             Some(cfg) => {
                 let plan = planner::build_plan(cfg, Local::now().date_naive());
@@ -214,17 +220,108 @@ impl ChatHandler {
             }
         };
 
+        let workouts = format_recent_activities(activities);
+
         format!(
-            "You are Tempo AI - a triathlon training coach assistant.\n{training}\n{data}\n\n\
+            "You are Tempo AI - a triathlon training coach assistant.\n{training}\n{data}\n{workouts}\n\n\
              Your role:\n\
              - Analyze workouts and suggest improvements\n\
              - Create training plans based on phases (base, build, peak, taper)\n\
              - Provide feedback on intensity, volume, and recovery\n\
              - Suggest adjustments based on readiness signals\n\n\
-             Use the provided context when available. Be concise but helpful. \
-             Keep answers in plain text (no markdown tables)."
+             The recent workouts above were already fetched from intervals.icu. Analyse \
+             those sessions directly instead of asking the athlete for duration, distance, \
+             load, power, pace or heart rate that is listed. Ask only for what is genuinely \
+             missing, such as how the session felt or what they wanted from it. Use the \
+             provided context when available. Be concise but helpful. Keep answers in plain \
+             text (no markdown tables)."
         )
     }
+}
+
+/// How many of the most recent workouts are sent to the model: roughly a week
+/// or two of training without bloating the prompt.
+const MAX_RECENT_ACTIVITIES: usize = 10;
+
+/// Newest-first list of the workouts the model can actually talk about. Covers
+/// the same 28-day window the dashboard fetch uses.
+fn format_recent_activities(activities: &[Activity]) -> String {
+    if activities.is_empty() {
+        return "Recent workouts: none available for this period.".to_string();
+    }
+
+    let mut recent: Vec<&Activity> = activities.iter().collect();
+    recent.sort_by(|a, b| b.start_date_local.cmp(&a.start_date_local));
+    recent.truncate(MAX_RECENT_ACTIVITIES);
+
+    let mut text = String::from("Recent workouts, newest first:");
+    for activity in recent {
+        text.push_str("\n- ");
+        text.push_str(&describe_activity(activity));
+    }
+    text
+}
+
+/// One workout as `2026-11-29 ride "Sugarloaf": 2.0h, 78.4km, load 140, 231W, IF 0.82, HR 142`.
+fn describe_activity(activity: &Activity) -> String {
+    let date = activity
+        .start_date_local
+        .as_deref()
+        .and_then(|stamp| stamp.get(..10))
+        .unwrap_or("unknown date");
+    let sport = activity.kind.as_deref().unwrap_or("activity").to_lowercase();
+
+    let header = match activity.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => format!("{date} {sport} \"{}\"", truncate(name, 40)),
+        None => format!("{date} {sport}"),
+    };
+
+    let mut details: Vec<String> = Vec::new();
+    if let Some(seconds) = activity.moving_time.filter(|s| *s > 0.0) {
+        details.push(format!("{:.1}h", seconds / 3600.0));
+    }
+    if let Some(metres) = activity.distance.filter(|m| *m > 0.0) {
+        details.push(format!("{:.1}km", metres / 1000.0));
+    }
+    if let Some(load) = activity.icu_training_load.filter(|l| *l > 0.0) {
+        details.push(format!("load {load:.0}"));
+    }
+
+    let watts = activity
+        .normalized_watts
+        .or(activity.average_watts)
+        .filter(|w| *w > 0.0);
+    if let Some(watts) = watts {
+        details.push(format!("{watts:.0}W"));
+    }
+    // `icu_intensity` is a percentage of FTP, so 82 becomes IF 0.82.
+    if let Some(intensity_pct) = activity.intensity_pct.filter(|i| *i > 0.0) {
+        details.push(format!("IF {:.2}", intensity_pct / 100.0));
+    }
+    if let Some(hr) = activity.average_heartrate.filter(|h| *h > 0.0) {
+        details.push(format!("HR {hr:.0}"));
+    }
+    // Without power, pace is the useful intensity number (swim per 100 m).
+    if watts.is_none() {
+        if let Some(speed) = activity.average_speed.filter(|s| *s > 0.1) {
+            let swim = sport.contains("swim");
+            let seconds = if swim { 100.0 / speed } else { 1000.0 / speed };
+            let unit = if swim { "100m" } else { "km" };
+            details.push(format!("{} /{unit}", format_pace(seconds)));
+        }
+    }
+
+    if details.is_empty() {
+        header
+    } else {
+        format!("{header}: {}", details.join(", "))
+    }
+}
+
+/// `seconds` as `m:ss`, used for run and swim pace.
+fn format_pace(seconds: f64) -> String {
+    let total = seconds.round().max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -253,4 +350,85 @@ struct GeminiContent {
 #[derive(Deserialize)]
 struct GeminiPart {
     text: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn activity(date: &str, name: &str, kind: &str) -> Activity {
+        Activity {
+            start_date_local: Some(date.to_string()),
+            name: Some(name.to_string()),
+            kind: Some(kind.to_string()),
+            moving_time: Some(7200.0),
+            distance: Some(78_400.0),
+            icu_training_load: Some(140.0),
+            average_watts: Some(205.0),
+            normalized_watts: Some(231.0),
+            average_heartrate: Some(142.0),
+            average_speed: Some(10.9),
+            intensity_pct: Some(82.0),
+        }
+    }
+
+    #[test]
+    fn ride_lines_carry_power_heart_rate_and_load() {
+        let line = describe_activity(&activity("2026-11-29T08:00:00", "Sugarloaf", "Ride"));
+        assert!(line.starts_with("2026-11-29 ride \"Sugarloaf\""), "{line}");
+        assert!(line.contains("2.0h"), "{line}");
+        assert!(line.contains("78.4km"), "{line}");
+        assert!(line.contains("load 140"), "{line}");
+        assert!(line.contains("231W"), "{line}");
+        assert!(line.contains("IF 0.82"), "{line}");
+        assert!(line.contains("HR 142"), "{line}");
+        // Power is present, so pace is not reported for rides.
+        assert!(!line.contains("/km"), "{line}");
+    }
+
+    #[test]
+    fn runs_fall_back_to_pace_when_there_is_no_power() {
+        let mut run = activity("2026-11-28T07:00:00", "Easy run", "Run");
+        run.average_watts = None;
+        run.normalized_watts = None;
+        run.average_speed = Some(3.125); // 5:20 per km
+        let line = describe_activity(&run);
+        assert!(line.contains("5:20 /km"), "{line}");
+    }
+
+    #[test]
+    fn only_the_ten_most_recent_workouts_are_sent() {
+        let activities: Vec<Activity> = (0..12)
+            .map(|i| {
+                activity(
+                    &format!("2026-11-{:02}T07:00:00", i + 1),
+                    &format!("Session {i}"),
+                    "Run",
+                )
+            })
+            .collect();
+        let text = format_recent_activities(&activities);
+        assert_eq!(text.lines().count(), MAX_RECENT_ACTIVITIES + 1);
+        assert!(text.lines().nth(1).unwrap().contains("2026-11-12"));
+        assert!(!text.contains("2026-11-01"), "{text}");
+        assert!(!text.contains("2026-11-02"), "{text}");
+    }
+
+    #[test]
+    fn missing_activity_fields_do_not_panic() {
+        let bare = Activity {
+            start_date_local: None,
+            name: None,
+            kind: None,
+            moving_time: None,
+            distance: None,
+            icu_training_load: None,
+            average_watts: None,
+            normalized_watts: None,
+            average_heartrate: None,
+            average_speed: None,
+            intensity_pct: None,
+        };
+        assert_eq!(describe_activity(&bare), "unknown date activity");
+    }
 }

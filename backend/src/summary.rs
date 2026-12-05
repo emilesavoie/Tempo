@@ -23,16 +23,20 @@ pub enum Sport {
 
 impl Sport {
     /// Maps an intervals.icu activity type to one of our three disciplines.
+    /// Matching ignores case because imported files do not always use the
+    /// exact casing intervals.icu shows in its own UI.
     pub fn from_type(t: &str) -> Sport {
-        match t {
-            "Swim" | "OpenWaterSwim" => Sport::Swim,
-            "Ride" | "VirtualRide" | "GravelRide" | "MountainBikeRide" | "EBikeRide" => Sport::Bike,
-            "Run" | "TrailRun" | "VirtualRun" => Sport::Run,
+        match t.to_ascii_lowercase().as_str() {
+            "swim" | "openwaterswim" => Sport::Swim,
+            "ride" | "virtualride" | "gravelride" | "mountainbikeride" | "ebikeride"
+            | "emountainbikeride" | "trackride" | "cyclocross" | "velomobile" | "handcycle"
+            | "cycling" => Sport::Bike,
+            "run" | "trailrun" | "virtualrun" | "treadmillrun" => Sport::Run,
             _ => Sport::Other,
         }
     }
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Sport::Swim => "swim",
             Sport::Bike => "bike",
@@ -74,8 +78,8 @@ pub struct Fitness {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Recovery {
-    pub hrv_7d: number | null;
-    pub hrv_28d: number | null;
+    pub hrv_7d: Option<f64>,
+    pub hrv_28d: Option<f64>,
     /// 7-day HRV vs 28-day baseline, in percent. Strongly negative = watch out.
     pub hrv_vs_baseline_pct: Option<f64>,
     pub resting_hr_7d: Option<f64>,
@@ -316,6 +320,13 @@ mod tests {
             moving_time: Some(secs),
             distance: Some(metres),
             icu_training_load: Some(load),
+            average_watts: None,
+            normalized_watts: None,
+            average_heartrate: None,
+            average_speed: None,
+            intensity_pct: None,
+            source: None,
+            note: None,
         }
     }
 
@@ -324,8 +335,29 @@ mod tests {
         assert_eq!(Sport::from_type("Swim"), Sport::Swim);
         assert_eq!(Sport::from_type("OpenWaterSwim"), Sport::Swim);
         assert_eq!(Sport::from_type("VirtualRide"), Sport::Bike);
+        assert_eq!(Sport::from_type("virtualride"), Sport::Bike);
+        assert_eq!(Sport::from_type("Cycling"), Sport::Bike);
+        assert_eq!(Sport::from_type("EMountainBikeRide"), Sport::Bike);
+        assert_eq!(Sport::from_type("TrackRide"), Sport::Bike);
         assert_eq!(Sport::from_type("TrailRun"), Sport::Run);
         assert_eq!(Sport::from_type("WeightTraining"), Sport::Other);
+    }
+
+    #[test]
+    fn a_ride_counts_as_bike_in_the_weekly_totals() {
+        let as_of = d("2026-12-05");
+        let acts = vec![
+            activity("2026-11-24", "VirtualRide", 3600.0, 60.0, 35_000.0),
+            activity("2026-12-02", "Run", 1800.0, 30.0, 5_000.0),
+        ];
+        let s = build(as_of, 28, &[], &acts);
+        let bike: f64 = s
+            .weeks
+            .iter()
+            .filter_map(|w| w.by_sport.get(&Sport::Bike))
+            .map(|t| t.hours)
+            .sum();
+        assert_eq!(bike, 1.0, "{s}");
     }
 
     #[test]

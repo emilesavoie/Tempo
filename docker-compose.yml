@@ -1,0 +1,28 @@
+services:
+  tempo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: tempo-runtime
+    ports:
+      - "${FRONTEND_PORT:-8080}:8080"
+      - "${BACKEND_PORT:-3000}:3000"
+    # Secrets and API keys are injected from the host .env file.
+    env_file:
+      - ${ENV_FILE:-.env}
+    volumes:
+      # Saved settings (PUT /api/config) persist here, not in the image.
+      - tempo-config:/app/config
+    environment:
+      - BACKEND_HOST=0.0.0.0
+      - BACKEND_PORT=3000
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  tempo-config:

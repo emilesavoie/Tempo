@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::{NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     pub race: Race,
     /// Weekly hours schedule; kept sorted by `from` after loading.
@@ -18,13 +18,13 @@ pub struct Config {
     pub safety: Safety,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Race {
     pub name: String,
     pub date: NaiveDate,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HoursEntry {
     pub from: NaiveDate,
     pub hours: f64,
@@ -64,6 +64,7 @@ fn default_long_run_day() -> Weekday {
 
 impl RhythmEntry {
     /// Used when the config has no `[[rhythm]]` entries at all.
+    #[cfg(test)]
     pub fn fallback(from: NaiveDate) -> Self {
         Self {
             from,
@@ -77,7 +78,7 @@ impl RhythmEntry {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Safety {
     /// A week's target is capped at this many percent above the last full week
     /// you actually trained. 0 turns the cap off.
@@ -110,11 +111,19 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self> {
         let mut cfg: Config = toml::from_str(text).context("invalid config file")?;
+        cfg.validate()?;
+        cfg.hours.sort_by_key(|h| h.from);
+        cfg.rhythm.sort_by_key(|r| r.from);
+        Ok(cfg)
+    }
+
+    /// Checks the invariants shared by the file loader and the config API.
+    pub fn validate(&self) -> Result<()> {
         ensure!(
-            !cfg.hours.is_empty(),
+            !self.hours.is_empty(),
             "add at least one [[hours]] entry with `from` and `hours`"
         );
-        for h in &cfg.hours {
+        for h in &self.hours {
             ensure!(
                 h.hours > 0.0 && h.hours <= 40.0,
                 "hours must be between 0 and 40 (got {} for {})",
@@ -122,7 +131,7 @@ impl Config {
                 h.from
             );
         }
-        for r in &cfg.rhythm {
+        for r in &self.rhythm {
             ensure!(
                 r.swim_sessions <= 7,
                 "swim_sessions must be 7 or fewer (entry from {})",
@@ -135,12 +144,16 @@ impl Config {
             );
         }
         ensure!(
-            cfg.safety.max_weekly_ramp_pct >= 0.0,
+            self.safety.max_weekly_ramp_pct >= 0.0,
             "max_weekly_ramp_pct can't be negative (use 0 to turn the cap off)"
         );
-        cfg.hours.sort_by_key(|h| h.from);
-        cfg.rhythm.sort_by_key(|r| r.from);
-        Ok(cfg)
+        Ok(())
+    }
+
+    /// Serialises back to the same TOML shape `parse` reads, so the config API
+    /// can save changes without inventing a second storage format.
+    pub fn to_toml(&self) -> Result<String> {
+        toml::to_string_pretty(self).context("could not serialise config")
     }
 
     /// Target hours for a normal week starting on `week_start`: the latest
@@ -155,6 +168,7 @@ impl Config {
     }
 
     /// The weekly rhythm in force for the week starting `week_start`.
+    #[cfg(test)]
     pub fn rhythm_for(&self, week_start: NaiveDate) -> RhythmEntry {
         self.rhythm
             .iter()
@@ -277,5 +291,21 @@ mod tests {
     fn rejects_a_negative_ramp_cap() {
         let bad = format!("{BASE}[safety]\nmax_weekly_ramp_pct = -5\n");
         assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn round_trips_through_toml() {
+        let cfg = Config::parse(include_str!("../tricoach.example.toml")).unwrap();
+        let again = Config::parse(&cfg.to_toml().unwrap()).unwrap();
+
+        assert_eq!(again.race.name, cfg.race.name);
+        assert_eq!(again.race.date, cfg.race.date);
+        assert_eq!(again.hours.len(), cfg.hours.len());
+        assert_eq!(again.rhythm.len(), cfg.rhythm.len());
+        assert_eq!(again.safety.max_weekly_ramp_pct, cfg.safety.max_weekly_ramp_pct);
+        assert_eq!(
+            again.rhythm_for(d("2027-01-11")).swim_sessions,
+            cfg.rhythm_for(d("2027-01-11")).swim_sessions
+        );
     }
 }

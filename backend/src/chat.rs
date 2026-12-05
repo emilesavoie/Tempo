@@ -102,41 +102,40 @@ impl ChatHandler {
         user_query: &str,
     ) -> Result<String> {
         let url = format!("{GEMINI_ENDPOINT}/{}:generateContent", self.model);
-        let body = json!({
-            "systemInstruction": {
-                "parts": [{ "text": system_prompt }]
-            },
-            "contents": [{
-                "role": "user",
-                "parts": [{ "text": user_query }]
-            }],
-            "generationConfig": {
-                "temperature": 0.7,
-                // Thinking models bill their reasoning against this budget, so a
-                // small value cuts the visible answer off mid-sentence.
-                "maxOutputTokens": 8192
-            }
-        });
-
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            // Gemini 3 can take a while even with light thinking; the request
+            // used to be cut off at 120s while the model was still generating.
+            .timeout(Duration::from_secs(180))
             .build()
             .context("could not build the HTTP client")?;
 
-        let response = client
-            .post(&url)
-            .header("x-goog-api-key", api_key)
-            .json(&body)
-            .send()
-            .await
-            .context("could not reach the Gemini API")?;
+        let started = std::time::Instant::now();
+        let level = thinking_level(&self.model);
+        let mut reply = post_gemini(
+            &client,
+            &url,
+            api_key,
+            &request_body(system_prompt, user_query, level),
+        )
+        .await?;
 
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .context("could not read the Gemini response")?;
+        // A model or API version that does not know `thinkingConfig` answers
+        // 400; fall back to the model's default thinking instead of failing.
+        if reply.0 == reqwest::StatusCode::BAD_REQUEST && level.is_some() {
+            eprintln!(
+                "Gemini rejected thinkingConfig, retrying with the model default: {}",
+                truncate(&reply.1, 200)
+            );
+            reply = post_gemini(
+                &client,
+                &url,
+                api_key,
+                &request_body(system_prompt, user_query, None),
+            )
+            .await?;
+        }
 
+        let (status, text) = reply;
         if !status.is_success() {
             return Err(anyhow!(
                 "Gemini returned {status}: {}",
@@ -147,7 +146,9 @@ impl ChatHandler {
         let parsed: GeminiResponse =
             serde_json::from_str(&text).context("Gemini returned an unexpected response shape")?;
 
-        extract_answer(parsed)
+        let answer = extract_answer(parsed)?;
+        eprintln!("AI Coach answered in {:.1}s", started.elapsed().as_secs_f64());
+        Ok(answer)
     }
 
     fn build_system_prompt(
@@ -231,6 +232,70 @@ impl ChatHandler {
              (no markdown tables)."
         )
     }
+}
+
+/// The visible answer and the model's reasoning share this budget, so it has
+/// to leave room for both (1024 cut replies off after one heading).
+const MAX_OUTPUT_TOKENS: u32 = 4096;
+
+/// Thinking level for Gemini 3 models: `low` keeps latency and cost down.
+/// `minimal` is not available on every Gemini 3 model, and earlier models
+/// reject `thinkingConfig` outright, hence `None`.
+fn thinking_level(model: &str) -> Option<&'static str> {
+    if model.starts_with("gemini-3") {
+        Some("low")
+    } else {
+        None
+    }
+}
+
+/// Request body for `generateContent`.
+fn request_body(
+    system_prompt: &str,
+    user_query: &str,
+    thinking: Option<&str>,
+) -> serde_json::Value {
+    let mut generation = json!({
+        "temperature": 0.7,
+        "maxOutputTokens": MAX_OUTPUT_TOKENS,
+    });
+    if let Some(level) = thinking {
+        generation["thinkingConfig"] = json!({ "thinkingLevel": level });
+    }
+
+    json!({
+        "systemInstruction": {
+            "parts": [{ "text": system_prompt }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": user_query }]
+        }],
+        "generationConfig": generation,
+    })
+}
+
+/// Sends one request and returns its status with the raw body.
+async fn post_gemini(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+) -> Result<(reqwest::StatusCode, String)> {
+    let response = client
+        .post(url)
+        .header("x-goog-api-key", api_key)
+        .json(body)
+        .send()
+        .await
+        .context("could not reach the Gemini API")?;
+
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .context("could not read the Gemini response")?;
+    Ok((status, text))
 }
 
 /// How many of the most recent workouts are sent to the model: roughly a week
@@ -506,6 +571,25 @@ mod tests {
         let answer = extract_answer(parsed).unwrap();
         assert!(answer.starts_with("Workout Breakdown:"), "{answer}");
         assert!(answer.contains("token limit"), "{answer}");
+    }
+
+    #[test]
+    fn gemini_three_requests_ask_for_low_thinking() {
+        let body = request_body("sys", "q", thinking_level(DEFAULT_MODEL));
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "low"
+        );
+        assert_eq!(
+            body["generationConfig"]["maxOutputTokens"],
+            MAX_OUTPUT_TOKENS
+        );
+    }
+
+    #[test]
+    fn earlier_models_do_not_get_a_thinking_config() {
+        let body = request_body("sys", "q", thinking_level("gemini-2.5-flash"));
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
     }
 
     #[test]

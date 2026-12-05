@@ -146,6 +146,7 @@ Ctrl+C stops each process.
 | `Address already in use` | Port 3000 (backend), 5173 (Vite) or 8080 (Docker) is taken. Stop the other process or pass `--port`. |
 | Dashboard shows a 401 or "Failed to fetch" | `INTERVALS_API_KEY` is missing, wrong, or not exported into the backend's environment. |
 | AI Coach says it is not configured | `GEMINI_API_KEY` is empty in the backend's environment; add it to `.env` and restart the backend. |
+| AI Coach fails with `operation timed out` | The Gemini call took longer than the backend's 180s limit. Gemini 3 models think before answering; the backend asks for the `low` thinking level. Check the backend log for the `AI Coach answered in ...s` line. |
 
 ## Run with Docker
 
@@ -180,7 +181,9 @@ ten most recent workouts: date, sport, name, duration, distance, load, power or
 normalized power, intensity factor, heart rate, and run/swim pace. The model is
 instructed to analyse those numbers directly instead of asking for them, to treat
 the newest entry as "my last workout" even when it has few metrics (a manually
-logged session, say), and never to substitute an older session for it. Chats
+logged session, say), and never to substitute an older session for it. Gemini 3
+requests ask for the `low` thinking level, since thinking tokens count against
+the output limit and higher levels blow past the request timeout. Chats
 are single-turn: each question is answered from a fresh 28-day fetch, with no
 memory of earlier messages and no writes to your intervals.icu calendar.
 

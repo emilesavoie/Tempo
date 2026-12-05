@@ -28,16 +28,17 @@ const suggestedPrompts = [
 // Chat Interface Component
 // -----------------------------------------------------------------------------
 
-function ChatInterface() {
+function ChatInterface({ active = true }: { active?: boolean }) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputValue, setInputValue] = useState("");
   const [isTyping, setIsTyping] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // Auto-scroll to bottom when messages change
+  // Auto-scroll to the newest message, including when the tab is reopened.
   useEffect(() => {
+    if (!active) return;
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+  }, [messages, isTyping, active]);
 
   const appendMessage = (role: ChatMessage["role"], content: string) => {
     setMessages((prev) => [
@@ -92,7 +93,7 @@ function ChatInterface() {
   };
 
   return (
-    <div className="flex h-full flex-col bg-[#151719]">
+    <div className={`h-full flex-col bg-[#151719] ${active ? "flex" : "hidden"}`}>
       <header className="border-b border-border px-6 py-4">
         <div className="flex items-center gap-3">
           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-accent text-[#111315]">

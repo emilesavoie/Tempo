@@ -721,9 +721,11 @@ function App() {
           )}
         </header>
 
-        {activeTab === "chat" ? (
-          <ChatInterface />
-        ) : activeTab === "settings" ? (
+        {/* The chat stays mounted while another tab is open so the
+            conversation and any in-flight reply survive a tab switch. */}
+        <ChatInterface active={activeTab === "chat"} />
+
+        {activeTab === "chat" ? null : activeTab === "settings" ? (
           <SettingsPanel />
         ) : (
           <div className="mx-auto max-w-[1500px] space-y-8 px-6 py-8 lg:px-10">

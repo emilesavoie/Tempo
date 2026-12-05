@@ -57,4 +57,24 @@ pub struct Activity {
     /// Intensity as a percentage of FTP: `82.0` is IF 0.82.
     #[serde(rename = "icu_intensity")]
     pub intensity_pct: Option<f64>,
+    /// Where intervals.icu got the activity, e.g. `STRAVA`, `GARMIN_CONNECT`.
+    pub source: Option<String>,
+    /// intervals.icu's marker on Strava stubs: "STRAVA activities are not
+    /// available via the API".
+    #[serde(rename = "_note")]
+    pub note: Option<String>,
+}
+
+impl Activity {
+    /// True when Strava hides this activity from API consumers. Since November
+    /// 2024 intervals.icu may only return `id` and `start_date_local` for a
+    /// Strava-sourced activity, so the type and every metric are missing even
+    /// though the session exists and is visible in the intervals.icu UI.
+    pub fn is_strava_hidden(&self) -> bool {
+        self.note.is_some()
+            || self
+                .source
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("strava"))
+    }
 }

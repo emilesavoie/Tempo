@@ -36,7 +36,7 @@ impl Sport {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Sport::Swim => "swim",
             Sport::Bike => "bike",
@@ -325,6 +325,8 @@ mod tests {
             average_heartrate: None,
             average_speed: None,
             intensity_pct: None,
+            source: None,
+            note: None,
         }
     }
 

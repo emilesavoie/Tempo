@@ -105,22 +105,22 @@ type DashboardData = {
 const sportConfig = {
   bike: {
     name: "Cycling",
-    color: "#D6FF5F",
+    color: "#FFFFFF",
     icon: Bike,
   },
   run: {
     name: "Running",
-    color: "#79B9FF",
+    color: "#9A9A9F",
     icon: Footprints,
   },
   swim: {
     name: "Swimming",
-    color: "#C19BFF",
+    color: "#6E6E74",
     icon: Waves,
   },
   other: {
     name: "Other",
-    color: "#929995",
+    color: "#4A4A4F",
     icon: Dumbbell,
   },
 } as const;
@@ -203,14 +203,14 @@ function getSportTotals(totals: Record<SportKey, SportStats>) {
 function getReadinessStyle(verdict: string) {
   switch (verdict.toLowerCase()) {
     case "go":
-      return "bg-[#D6FF5F]/10 text-accent";
+      return "bg-[#FFFFFF]/10 text-accent";
     case "caution":
-      return "bg-yellow-400/10 text-yellow-400";
+      return "bg-[#A1A1A6]/10 text-[#C7C7CC]";
     case "rest":
     case "stop":
-      return "bg-red-400/10 text-red-400";
+      return "bg-[#8E8E93]/10 text-[#A1A1A6]";
     default:
-      return "bg-[#292E32] text-muted";
+      return "bg-[#26262A] text-muted";
   }
 }
 
@@ -234,9 +234,9 @@ function Sidebar({
   ];
 
   return (
-    <aside className="fixed inset-y-0 left-0 z-20 hidden w-64 flex-col border-r border-border bg-[#151719] px-5 py-6 lg:flex">
+    <aside className="fixed inset-y-0 left-0 z-20 hidden w-64 flex-col border-r border-border bg-[#0A0A0B] px-5 py-6 lg:flex">
       <div className="flex items-center gap-3 px-2">
-        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-accent text-[#111315]">
+        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-accent text-[#0A0A0B]">
           <Activity size={21} strokeWidth={2.5} />
         </div>
         <span className="text-2xl font-bold tracking-tight">tempo</span>
@@ -254,8 +254,8 @@ function Sidebar({
               onClick={() => setActiveTab(item.id)}
               className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm transition ${
                 activeTab === item.id
-                  ? "bg-[#292E32] font-medium text-accent"
-                  : "text-[#A1A6A3] hover:bg-[#202427] hover:text-white"
+                  ? "bg-[#26262A] font-medium text-accent"
+                  : "text-[#A1A1A6] hover:bg-[#141416] hover:text-white"
               }`}
             >
               <item.icon size={18} />
@@ -270,8 +270,8 @@ function Sidebar({
           onClick={() => setActiveTab("settings")}
           className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm transition ${
             activeTab === "settings"
-              ? "bg-[#292E32] font-medium text-accent"
-              : "text-muted hover:bg-[#202427] hover:text-white"
+              ? "bg-[#26262A] font-medium text-accent"
+              : "text-muted hover:bg-[#141416] hover:text-white"
           }`}
         >
           <Settings size={18} />
@@ -279,7 +279,7 @@ function Sidebar({
         </button>
 
         <div className="flex items-center gap-3 border-t border-border px-2 pt-5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#343A3D]">
+          <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#26262A]">
             <UserRound size={18} />
           </div>
           <div className="min-w-0 flex-1">
@@ -305,7 +305,7 @@ function MetricCard({
   icon: typeof Activity;
 }) {
   return (
-    <div className="rounded-xl border border-border bg-surface p-5 transition hover:border-[#41484B]">
+    <div className="rounded-xl border border-border bg-surface p-5 transition hover:border-[#3A3A3F]">
       <div className="flex items-center justify-between">
         <span className="text-sm text-muted">{label}</span>
         <Icon size={18} className="text-muted" />
@@ -353,7 +353,7 @@ function TrainingChart({ weeks }: { weeks: WeekSummary[] }) {
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={chartData}>
               <CartesianGrid
-                stroke="#292E32"
+                stroke="#26262A"
                 vertical={false}
                 strokeDasharray="3 3"
               />
@@ -361,23 +361,23 @@ function TrainingChart({ weeks }: { weeks: WeekSummary[] }) {
                 dataKey="week"
                 axisLine={false}
                 tickLine={false}
-                tick={{ fill: "#929995", fontSize: 12 }}
+                tick={{ fill: "#8E8E93", fontSize: 12 }}
                 dy={10}
               />
               <YAxis
                 axisLine={false}
                 tickLine={false}
-                tick={{ fill: "#929995", fontSize: 12 }}
+                tick={{ fill: "#8E8E93", fontSize: 12 }}
                 tickFormatter={(value: number) => `${value}h`}
                 width={35}
               />
               <Tooltip
-                cursor={{ fill: "#292E32", opacity: 0.5 }}
+                cursor={{ fill: "#26262A", opacity: 0.5 }}
                 contentStyle={{
-                  background: "#202427",
-                  border: "1px solid #41484B",
+                  background: "#141416",
+                  border: "1px solid #3A3A3F",
                   borderRadius: "8px",
-                  color: "#F2F2EF",
+                  color: "#F5F5F5",
                 }}
                                 formatter={(value) => [
                   `${Number(value ?? 0).toFixed(1)} hours`,
@@ -386,7 +386,7 @@ function TrainingChart({ weeks }: { weeks: WeekSummary[] }) {
               />
               <Bar
                 dataKey="hours"
-                fill="#D6FF5F"
+                fill="#FFFFFF"
                 radius={[5, 5, 0, 0]}
                 maxBarSize={48}
               />
@@ -440,7 +440,7 @@ function SportDistribution({ totals }: { totals: Record<SportKey, SportStats> })
                   </span>
                 </div>
 
-                <div className="h-2 overflow-hidden rounded-full bg-[#292E32]">
+                <div className="h-2 overflow-hidden rounded-full bg-[#26262A]">
                   <div
                     className="h-full rounded-full"
                     style={{
@@ -579,8 +579,8 @@ function ReadinessCard({ readiness }: { readiness: Readiness }) {
                 signal.level === "ok"
                   ? "bg-accent"
                   : signal.level === "warning"
-                    ? "bg-yellow-400"
-                    : "bg-red-400"
+                    ? "bg-[#A1A1A6]"
+                    : "bg-[#5A5A60]"
               }`}
             />
             <div className="min-w-0">
@@ -688,7 +688,7 @@ function App() {
   ];
 
   return (
-    <div className="min-h-screen bg-background text-[#F2F2EF]">
+    <div className="min-h-screen bg-background text-[#F5F5F5]">
       <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
 
       <main className="min-h-screen lg:pl-64">
@@ -714,7 +714,7 @@ function App() {
               <button className="text-muted transition hover:text-white">
                 <Bell size={19} />
               </button>
-              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#343A3D]">
+              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#26262A]">
                 <UserRound size={16} />
               </div>
             </div>
@@ -753,14 +753,14 @@ function App() {
                 Loading your training data...
               </div>
             ) : error && !data ? (
-              <div className="rounded-xl border border-red-400/30 bg-red-400/5 p-6">
-                <h2 className="font-semibold text-red-400">
+              <div className="rounded-xl border border-border bg-surface p-6">
+                <h2 className="font-semibold">
                   Unable to load dashboard
                 </h2>
                 <p className="mt-2 text-sm text-muted">{error}</p>
                 <button
                   onClick={() => setRefreshKey((key) => key + 1)}
-                  className="mt-5 rounded-lg border border-border px-4 py-2 text-sm hover:bg-[#292E32]"
+                  className="mt-5 rounded-lg border border-border px-4 py-2 text-sm hover:bg-[#26262A]"
                 >
                   Try again
                 </button>
@@ -768,7 +768,7 @@ function App() {
             ) : data ? (
               <>
                 {error && (
-                  <p className="text-xs text-yellow-400">
+                  <p className="text-xs text-muted">
                     Refresh failed. Showing the last successfully loaded data.
                   </p>
                 )}

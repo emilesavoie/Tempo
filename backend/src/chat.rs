@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use crate::calendar::WorkoutProposal;
 use crate::config::Config;
 use crate::models::Activity;
 use crate::planner;
@@ -182,11 +183,41 @@ impl ChatHandler {
                     .map(|f| format!("Fitness: CTL={:.1}, ATL={:.1}, TSB={:.1}", f.ctl, f.atl, f.tsb))
                     .unwrap_or_default();
 
+                // Per-sport totals, not just the weekly total: otherwise the
+                // model cannot tell whether any cycling was recorded, and
+                // answers "no bike workouts" even when the week has one.
+                // Newest first: the weeks come out of a BTreeMap in date order,
+                // so `take(3)` used to describe the oldest three weeks.
                 let weeks_text = summary
                     .weeks
                     .iter()
+                    .rev()
                     .take(3)
-                    .map(|w| format!("Week of {}: {}h total", w.week_start, w.total_hours))
+                    .map(|w| {
+                        let sports = w
+                            .by_sport
+                            .iter()
+                            .map(|(sport, t)| {
+                                format!(
+                                    "{} {} sessions {:.1}h {:.1}km load {:.0}",
+                                    sport.label(),
+                                    t.sessions,
+                                    t.hours,
+                                    t.distance_km,
+                                    t.load
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if sports.is_empty() {
+                            format!("Week of {}: no sessions", w.week_start)
+                        } else {
+                            format!(
+                                "Week of {}: {}h total ({sports})",
+                                w.week_start, w.total_hours
+                            )
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
 
@@ -211,9 +242,11 @@ impl ChatHandler {
         };
 
         let workouts = format_recent_activities(activities);
+        let today = Local::now().date_naive();
 
         format!(
-            "You are Tempo AI - a triathlon training coach assistant.\n{training}\n{data}\n{workouts}\n\n\
+            "You are Tempo AI - a triathlon training coach assistant.\n\
+             Today is {}.\n{training}\n{data}\n{workouts}\n\n\
              Your role:\n\
              - Analyze workouts and suggest improvements\n\
              - Create training plans based on phases (base, build, peak, taper)\n\
@@ -221,16 +254,74 @@ impl ChatHandler {
              - Suggest adjustments based on readiness signals\n\n\
              The recent workouts above were already fetched from intervals.icu. Analyse \
              those sessions directly instead of asking the athlete for duration, distance, \
-             load, power, pace or heart rate that is listed. Ask only for what is genuinely \
+             load, power, pace or heart rate that is listed. The weekly totals already \
+             break activity down by sport (swim, bike, run, other): before saying a \
+             discipline has nothing logged, check both those totals and the workouts below. \
+             Ask only for what is genuinely \
              missing, such as how the session felt or what they wanted from it. The first \
              entry is the athlete's most recent workout: when the athlete asks about \
              \"my last workout\" (or the last ride, run, ...), analyse that entry. If it \
              has few or no metrics - a manually logged session, for example - say what is \
              known about it and ask for the missing specifics, but never push the athlete \
-             to an older session or quietly analyse an older one instead. Use the provided \
+             to an older session or quietly analyse an older one instead. A session marked \
+             \"Strava-synced session\" is a real recorded workout whose details Strava does \
+             not let intervals.icu share through its API: that is never a manual entry, and \
+             it is not evidence that a discipline was not trained. Explain that and suggest \
+             connecting the device (Garmin, Zwift, Wahoo...) to intervals.icu directly, \
+             rather than asking the athlete to type the numbers back in. Use the provided \
              context when available. Be concise but helpful. Keep answers in plain text \
-             (no markdown tables)."
+             (no markdown tables).\n\n{SCHEDULING}",
+            today.format("%A, %Y-%m-%d")
         )
+    }
+}
+
+/// Appended to the system prompt: how to propose a session the athlete can
+/// confirm. The block is stripped from the visible reply, so the prose stays
+/// readable and the athlete never sees raw JSON.
+const SCHEDULING: &str = r#"Scheduling workouts:
+- You cannot write to the calendar yourself. When the athlete asks you to schedule, add or plan a session on a date, design it, describe it briefly, then append exactly one proposal block at the very end of your reply, on its own lines:
+[tricoach-workout]{"date":"2026-12-06","type":"VirtualRide","name":"Endurance 90","duration_min":90,"description":"- 10m 55%\n- 70m 70%\n- 10m 55%"}[/tricoach-workout]
+- Fill the description with intervals.icu workout text, one step per line as "- <duration> <target>", for example "- 15m 60%" or "- 3x8m 105% 4m 55%". duration_min is the planned moving time in minutes; use the athlete's type names (Ride, VirtualRide, Run, Swim, WeightTraining).
+- The block is only a proposal. The athlete sees a confirm button and decides; never say a session is on their calendar until they confirm.
+- Only propose a date of today or later, and respect the phase and weekly hours above."#;
+
+const PROPOSAL_OPEN: &str = "[tricoach-workout]";
+const PROPOSAL_CLOSE: &str = "[/tricoach-workout]";
+const UNREADABLE_PROPOSAL: &str = "_(That workout could not be read. Ask me to design it again.)_";
+
+/// Separates the visible answer from the proposal block the model appends when
+/// it designs a session. The block never reaches the athlete as raw text.
+pub fn split_proposal(reply: String) -> (String, Option<WorkoutProposal>) {
+    let Some(start) = reply.find(PROPOSAL_OPEN) else {
+        return (reply, None);
+    };
+
+    let body_start = start + PROPOSAL_OPEN.len();
+    let (json, after) = match reply[body_start..].find(PROPOSAL_CLOSE) {
+        Some(offset) => (
+            &reply[body_start..body_start + offset],
+            body_start + offset + PROPOSAL_CLOSE.len(),
+        ),
+        None => (&reply[body_start..], reply.len()),
+    };
+
+    let mut visible = String::new();
+    visible.push_str(reply[..start].trim_end());
+    visible.push_str(reply[after..].trim_start());
+    let mut visible = visible.trim().to_string();
+    if visible.is_empty() {
+        visible.push_str("Here is the session I put together.");
+    }
+
+    match serde_json::from_str::<WorkoutProposal>(json.trim()) {
+        Ok(proposal) => (visible, Some(proposal)),
+        Err(err) => {
+            eprintln!("could not read the proposed workout: {err}");
+            visible.push_str("\n\n");
+            visible.push_str(UNREADABLE_PROPOSAL);
+            (visible, None)
+        }
     }
 }
 
@@ -329,6 +420,16 @@ fn describe_activity(activity: &Activity) -> String {
         .as_deref()
         .and_then(|stamp| stamp.get(..10))
         .unwrap_or("unknown date");
+    // Strava hides the data itself, so a real recorded session arrives with no
+    // type and no metrics. Name that explicitly: otherwise it reads as a manual
+    // entry and the athlete is told their ride was never logged.
+    if activity.is_strava_hidden() {
+        return format!(
+            "{date} Strava-synced session (recorded, but Strava's API policy withholds \
+             type, duration, power, heart rate and load from intervals.icu)"
+        );
+    }
+
     let sport = activity.kind.as_deref().unwrap_or("activity").to_lowercase();
 
     let header = match activity.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
@@ -468,6 +569,8 @@ mod tests {
             average_heartrate: Some(142.0),
             average_speed: Some(10.9),
             intensity_pct: Some(82.0),
+            source: None,
+            note: None,
         }
     }
 
@@ -527,6 +630,8 @@ mod tests {
             average_heartrate: None,
             average_speed: None,
             intensity_pct: None,
+            source: None,
+            note: None,
         };
         assert_eq!(
             describe_activity(&bare),
@@ -616,5 +721,148 @@ mod tests {
         let prompt = handler.build_system_prompt(None, &activities);
         assert!(prompt.contains("most recent workout"), "{prompt}");
         assert!(prompt.contains("never push the athlete"), "{prompt}");
+    }
+
+    #[test]
+    fn the_prompt_breaks_the_week_down_by_sport() {
+        use crate::summary::{Recovery, Sport, SportTotals, WeekSummary};
+
+        let handler = ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+        };
+
+        let mut by_sport = std::collections::BTreeMap::new();
+        by_sport.insert(
+            Sport::Bike,
+            SportTotals {
+                sessions: 1,
+                hours: 1.5,
+                load: 90.0,
+                distance_km: 42.0,
+            },
+        );
+        let summary = Summary {
+            as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(),
+            fitness: None,
+            recovery: Recovery::default(),
+            weeks: vec![WeekSummary {
+                week_start: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+                partial: false,
+                by_sport,
+                total_hours: 1.5,
+                total_load: 90.0,
+            }],
+        };
+        let readiness = Readiness {
+            as_of: summary.as_of,
+            verdict: Verdict::Go,
+            signals: Vec::new(),
+        };
+
+        let prompt = handler.build_system_prompt(Some((summary, readiness)), &[]);
+        assert!(prompt.contains("bike 1 sessions"), "{prompt}");
+        assert!(prompt.contains("1.5h"), "{prompt}");
+        assert!(prompt.contains("by sport"), "{prompt}");
+    }
+
+    /// The exact shape intervals.icu returns for a Strava-sourced activity:
+    /// no type, no metrics, only a date, a source and a note.
+    const STRAVA_STUB: &str = r#"{
+        "id": "12847086233",
+        "icu_athlete_id": "i12345",
+        "start_date_local": "2026-12-04T18:53:20",
+        "source": "STRAVA",
+        "_note": "STRAVA activities are not available via the API"
+    }"#;
+
+    #[test]
+    fn a_strava_stub_is_not_reported_as_a_manual_entry() {
+        let stub: Activity = serde_json::from_str(STRAVA_STUB).unwrap();
+        assert!(stub.is_strava_hidden());
+
+        let line = describe_activity(&stub);
+        assert!(line.starts_with("2026-12-04 Strava-synced session"), "{line}");
+        assert!(line.contains("Strava's API policy"), "{line}");
+        assert!(!line.contains("no metrics recorded"), "{line}");
+    }
+
+    #[test]
+    fn the_prompt_explains_strava_sessions_instead_of_missing_data() {
+        let handler = ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+        };
+        let stub: Activity = serde_json::from_str(STRAVA_STUB).unwrap();
+        let prompt = handler.build_system_prompt(None, &[stub]);
+        assert!(prompt.contains("Strava-synced session"), "{prompt}");
+        assert!(prompt.contains("never a manual entry"), "{prompt}");
+        assert!(prompt.contains("connecting the device"), "{prompt}");
+    }
+
+    #[test]
+    fn a_proposal_block_is_split_off_the_visible_reply() {
+        let reply = concat!(
+            "Here is a 90 minute endurance ride for tomorrow.\n\n",
+            "[tricoach-workout]{\"date\":\"2026-12-06\",\"type\":\"VirtualRide\",",
+            "\"name\":\"Endurance 90\",\"duration_min\":90,",
+            "\"description\":\"- 90m 70%\"}[/tricoach-workout]"
+        );
+
+        let (visible, proposal) = split_proposal(reply.to_string());
+        assert_eq!(visible, "Here is a 90 minute endurance ride for tomorrow.");
+
+        let proposal = proposal.expect("proposal should parse");
+        assert_eq!(proposal.date.to_string(), "2026-12-06");
+        assert_eq!(proposal.kind, "VirtualRide");
+        assert_eq!(proposal.duration_min, Some(90));
+        assert_eq!(proposal.description, "- 90m 70%");
+    }
+
+    #[test]
+    fn a_reply_without_a_proposal_is_unchanged() {
+        let reply = "Your readiness looks fine. Go easy today.";
+        let (visible, proposal) = split_proposal(reply.to_string());
+        assert_eq!(visible, reply);
+        assert!(proposal.is_none());
+    }
+
+    #[test]
+    fn an_unreadable_proposal_is_flagged_instead_of_shown_raw() {
+        let reply = "Plan for Saturday.\n[tricoach-workout]{not json}[/tricoach-workout]";
+        let (visible, proposal) = split_proposal(reply.to_string());
+        assert!(proposal.is_none());
+        assert!(visible.starts_with("Plan for Saturday."), "{visible}");
+        assert!(visible.contains("could not be read"), "{visible}");
+        assert!(!visible.contains("tricoach-workout"), "{visible}");
+    }
+
+    #[test]
+    fn the_prompt_carries_todays_date_and_the_proposal_rules() {
+        let handler = ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+        };
+        let prompt = handler.build_system_prompt(None, &[]);
+        assert!(prompt.contains("Today is "), "{prompt}");
+        assert!(prompt.contains("[tricoach-workout]"), "{prompt}");
+        assert!(prompt.contains("Only propose a date of today or later"), "{prompt}");
+    }
+
+    #[test]
+    fn activities_from_other_sources_keep_their_metrics() {
+        let garmin: Activity = serde_json::from_str(
+            r#"{"start_date_local":"2026-12-04T08:00:00","type":"VirtualRide",
+                "name":"Zwift race","moving_time":3600,"distance":35000,
+                "icu_training_load":80,"source":"GARMIN_CONNECT"}"#,
+        )
+        .unwrap();
+        assert!(!garmin.is_strava_hidden());
+        let line = describe_activity(&garmin);
+        assert!(line.contains("virtualride"), "{line}");
+        assert!(line.contains("1.0h"), "{line}");
     }
 }

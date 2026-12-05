@@ -135,7 +135,9 @@ Open http://localhost:5173.
 - **Settings** - save race, weekly hours, rhythm and ramp cap; validated by the
   backend and written to `tricoach.toml` through `PUT /api/config`
 - **AI Coach** - ask a question; needs `GEMINI_API_KEY` in the backend
-  environment
+  environment. Ask it to schedule a session and it designs one, then shows a
+  card: nothing reaches your calendar until you press "Add to intervals.icu",
+  which writes a planned workout through `POST /api/workouts`
 
 Ctrl+C stops each process.
 

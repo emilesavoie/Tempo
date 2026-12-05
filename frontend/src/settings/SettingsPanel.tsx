@@ -24,7 +24,7 @@ type TrainingConfig = {
 };
 
 const inputClass =
-  "w-full rounded-lg border border-border bg-[#202427] px-3 py-2 text-sm text-white focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20";
+  "w-full rounded-lg border border-border bg-[#141416] px-3 py-2 text-sm text-white focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20";
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);
@@ -120,7 +120,7 @@ function DayPicker({
             onClick={() => toggle(day)}
             className={`rounded-md px-2 py-1 text-[11px] uppercase tracking-wide transition ${
               value.includes(day)
-                ? "bg-accent font-semibold text-[#111315]"
+                ? "bg-accent font-semibold text-[#0A0A0B]"
                 : "border border-border text-muted hover:text-white"
             }`}
           >
@@ -265,8 +265,8 @@ function SettingsPanel() {
   if (!config) {
     return (
       <div className="mx-auto max-w-[1100px] px-6 py-8 lg:px-10">
-        <div className="rounded-xl border border-red-400/30 bg-red-400/5 p-6">
-          <h2 className="font-semibold text-red-400">
+        <div className="rounded-xl border border-border bg-surface p-6">
+          <h2 className="font-semibold">
             Unable to load settings
           </h2>
           <p className="mt-2 text-sm text-muted">{error}</p>
@@ -365,7 +365,7 @@ function SettingsPanel() {
               }
               disabled={config.hours.length === 1}
               title="Remove entry"
-              className="mb-0.5 flex h-9 w-9 items-center justify-center rounded-lg border border-border text-muted transition hover:border-red-400/40 hover:text-red-400 disabled:opacity-30"
+              className="mb-0.5 flex h-9 w-9 items-center justify-center rounded-lg border border-border text-muted transition hover:border-[#5A5A60] hover:text-white disabled:opacity-30"
             >
               <Trash2 size={15} />
             </button>
@@ -377,7 +377,7 @@ function SettingsPanel() {
           onClick={() =>
             update({ hours: [...config.hours, { from: today(), hours: 6 }] })
           }
-          className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted transition hover:bg-[#292E32] hover:text-white"
+          className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted transition hover:bg-[#26262A] hover:text-white"
         >
           <Plus size={15} />
           Add hours change
@@ -395,7 +395,7 @@ function SettingsPanel() {
         {config.rhythm.map((entry, index) => (
           <div
             key={index}
-            className="rounded-lg border border-border bg-[#151719] p-4"
+            className="rounded-lg border border-border bg-[#0A0A0B] p-4"
           >
             <div className="grid gap-4 sm:grid-cols-3">
               <label className="block">
@@ -434,7 +434,7 @@ function SettingsPanel() {
                       rhythm: config.rhythm.filter((_, i) => i !== index),
                     })
                   }
-                  className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted transition hover:border-red-400/40 hover:text-red-400"
+                  className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted transition hover:border-[#5A5A60] hover:text-white"
                 >
                   <Trash2 size={15} />
                   Remove
@@ -522,7 +522,7 @@ function SettingsPanel() {
               ],
             })
           }
-          className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted transition hover:bg-[#292E32] hover:text-white"
+          className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted transition hover:bg-[#26262A] hover:text-white"
         >
           <Plus size={15} />
           Add rhythm change
@@ -559,7 +559,7 @@ function SettingsPanel() {
           type="button"
           onClick={() => void save()}
           disabled={saving}
-          className="flex items-center gap-2 rounded-xl bg-accent px-4 py-2.5 text-sm font-medium text-[#111315] transition hover:bg-[#b8f559]/90 disabled:opacity-60"
+          className="flex items-center gap-2 rounded-xl bg-accent px-4 py-2.5 text-sm font-medium text-[#0A0A0B] transition hover:bg-white/90 disabled:opacity-60"
         >
           {saving ? (
             <RefreshCw size={16} className="animate-spin" />
@@ -570,7 +570,7 @@ function SettingsPanel() {
         </button>
 
         {saved && <p className="text-sm text-accent">{saved}</p>}
-        {error && <p className="text-sm text-red-400">{error}</p>}
+        {error && <p className="text-sm text-[#C7C7CC]">{error}</p>}
       </div>
     </div>
   );

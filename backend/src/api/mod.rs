@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::{
+    calendar::{self, WorkoutProposal},
     client::IntervalsClient,
     chat::ChatHandler,
     readiness::{self, Readiness, Thresholds},
@@ -49,6 +50,33 @@ struct DashboardResponse {
     readiness: Readiness,
 }
 
+#[derive(Serialize)]
+struct ChatResponse {
+    reply: String,
+    /// A session the coach designed, shown to the athlete as a confirm card.
+    /// Nothing is written to the calendar until they accept it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposal: Option<WorkoutProposal>,
+}
+
+/// Body of `POST /api/workouts`: the proposal the athlete confirmed.
+#[derive(Deserialize)]
+struct CreateWorkoutRequest {
+    date: NaiveDate,
+    #[serde(rename = "type")]
+    kind: String,
+    name: String,
+    #[serde(default)]
+    duration_min: Option<u32>,
+    description: String,
+}
+
+#[derive(Serialize)]
+struct CreateWorkoutResponse {
+    ids: Vec<i64>,
+    event: calendar::NewEvent,
+}
+
 async fn health(State(_state): State<Arc<AppState>>) -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok".into() })
 }
@@ -58,7 +86,7 @@ async fn health(State(_state): State<Arc<AppState>>) -> Json<HealthResponse> {
 async fn handle_chat_stream(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatRequest>,
-) -> String {
+) -> Json<ChatResponse> {
     let config = state.config.read().await.clone();
 
     // Fetch dashboard data for context
@@ -86,7 +114,7 @@ async fn handle_chat_stream(
     };
 
     let chat_handler = ChatHandler::new(config);
-    match chat_handler
+    let response = match chat_handler
         .handle_streaming(request.query, dashboard_data, &activities)
         .await
     {
@@ -95,10 +123,64 @@ async fn handle_chat_stream(
             while let Some(chunk) = stream.recv().await {
                 full_response.push_str(&chunk);
             }
-            full_response
+
+            // The visible answer is separated from the proposed session. The
+            // date is checked here, against the server clock, because the
+            // model's idea of "tomorrow" is not trustworthy.
+            let (reply, proposal) = crate::chat::split_proposal(full_response);
+            let proposal = proposal.and_then(|proposal| {
+                match proposal.validate(Local::now().date_naive()) {
+                    Ok(proposal) => Some(proposal),
+                    Err(err) => {
+                        eprintln!("dropped a proposed workout: {err}");
+                        None
+                    }
+                }
+            });
+
+            ChatResponse { reply, proposal }
         }
-        Err(e) => format!("Error: {e}"),
+        Err(e) => ChatResponse {
+            reply: format!("Error: {e}"),
+            proposal: None,
+        },
+    };
+
+    Json(response)
+}
+
+/// Writes a confirmed workout to the intervals.icu calendar. Idempotent per
+/// date and name, so confirming the same session twice updates one event.
+async fn create_workout(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreateWorkoutRequest>,
+) -> Result<Json<CreateWorkoutResponse>, (StatusCode, String)> {
+    let proposal = WorkoutProposal {
+        date: request.date,
+        kind: request.kind,
+        name: request.name,
+        duration_min: request.duration_min,
+        description: request.description,
     }
+    .validate(Local::now().date_naive())
+    .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
+
+    let event = proposal.to_new_event();
+    let reply = state
+        .client
+        .upsert_events(std::slice::from_ref(&event))
+        .await
+        .map_err(|err| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("intervals.icu did not accept the workout: {err}"),
+            )
+        })?;
+
+    Ok(Json(CreateWorkoutResponse {
+        ids: calendar::event_ids(&reply),
+        event,
+    }))
 }
 
 /// Returns the current training config, or `null` if none has been set up.
@@ -157,6 +239,7 @@ pub fn router(
         .route("/api/dashboard", get(dashboard))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/chat/stream", post(handle_chat_stream))
+        .route("/api/workouts", post(create_workout))
         .layer(cors)
         .with_state(state)
 }

@@ -1,5 +1,13 @@
-
 import { useEffect, useState } from "react";
+import { 
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+} from "recharts";
 
 import {
   Activity,
@@ -21,15 +29,11 @@ import {
   Dumbbell,
 } from "lucide-react";
 
-import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-} from "recharts";
+import { IconAi } from "@tabler/icons-react"
+
+import "./index.css";
+import ChatInterface from "./chat/ChatInterface";
+import SettingsPanel from "./settings/SettingsPanel";
 
 // -----------------------------------------------------------------------------
 // API types
@@ -155,23 +159,44 @@ function formatWeek(date: string): string {
   });
 }
 
-function getLatestWeek(weeks: WeekSummary[]): WeekSummary | undefined {
-  return weeks.length > 0 ? weeks[weeks.length - 1] : undefined;
+type SportKey = keyof typeof sportConfig;
+
+function emptySportStats(): SportStats {
+  return { sessions: 0, hours: 0, load: 0, distance_km: 0 };
 }
 
-function getSportTotals(week: WeekSummary | undefined) {
-  if (!week) return [];
+/** Totals per sport across every week in the loaded window, not just the latest
+ * week, so a sport stays visible when the current week has no session of it. */
+function totalBySport(weeks: WeekSummary[]): Record<SportKey, SportStats> {
+  const totals: Record<SportKey, SportStats> = {
+    bike: emptySportStats(),
+    run: emptySportStats(),
+    swim: emptySportStats(),
+    other: emptySportStats(),
+  };
 
-  return (Object.keys(sportConfig) as Array<keyof typeof sportConfig>)
-    .map((key) => {
+  for (const week of weeks) {
+    for (const key of Object.keys(totals) as SportKey[]) {
       const stats = week.by_sport[key];
+      if (!stats) continue;
 
-      return {
-        key,
-        ...sportConfig[key],
-        hours: stats?.hours ?? 0,
-      };
-    })
+      totals[key].sessions += stats.sessions;
+      totals[key].hours += stats.hours;
+      totals[key].load += stats.load;
+      totals[key].distance_km += stats.distance_km;
+    }
+  }
+
+  return totals;
+}
+
+function getSportTotals(totals: Record<SportKey, SportStats>) {
+  return (Object.keys(sportConfig) as SportKey[])
+    .map((key) => ({
+      key,
+      ...sportConfig[key],
+      hours: totals[key].hours,
+    }))
     .filter((sport) => sport.hours > 0);
 }
 
@@ -193,12 +218,19 @@ function getReadinessStyle(verdict: string) {
 // Components
 // -----------------------------------------------------------------------------
 
-function Sidebar() {
+function Sidebar({
+  activeTab,
+  setActiveTab,
+}: {
+  activeTab: string;
+  setActiveTab: (id: string) => void;
+}) {
   const navigation = [
-    { label: "Overview", icon: LayoutDashboard, active: true },
-    { label: "Activities", icon: Activity },
-    { label: "Analytics", icon: ChartNoAxesCombined },
-    { label: "Training", icon: CalendarDays },
+    { label: "Overview", icon: LayoutDashboard, id: "overview" },
+    { label: "Activities", icon: Activity, id: "activities" },
+    { label: "Analytics", icon: ChartNoAxesCombined, id: "analytics" },
+    { label: "Training", icon: CalendarDays, id: "training" },
+    { label: "AI Coach", icon: IconAi, id: "chat" },
   ];
 
   return (
@@ -219,8 +251,9 @@ function Sidebar() {
           {navigation.map((item) => (
             <button
               key={item.label}
+              onClick={() => setActiveTab(item.id)}
               className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm transition ${
-                item.active
+                activeTab === item.id
                   ? "bg-[#292E32] font-medium text-accent"
                   : "text-[#A1A6A3] hover:bg-[#202427] hover:text-white"
               }`}
@@ -233,7 +266,14 @@ function Sidebar() {
       </div>
 
       <div className="mt-auto space-y-2">
-        <button className="flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm text-muted hover:bg-[#202427] hover:text-white">
+        <button
+          onClick={() => setActiveTab("settings")}
+          className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm transition ${
+            activeTab === "settings"
+              ? "bg-[#292E32] font-medium text-accent"
+              : "text-muted hover:bg-[#202427] hover:text-white"
+          }`}
+        >
           <Settings size={18} />
           Settings
         </button>
@@ -328,7 +368,7 @@ function TrainingChart({ weeks }: { weeks: WeekSummary[] }) {
                 axisLine={false}
                 tickLine={false}
                 tick={{ fill: "#929995", fontSize: 12 }}
-                tickFormatter={(value) => `${value}h`}
+                tickFormatter={(value: number) => `${value}h`}
                 width={35}
               />
               <Tooltip
@@ -339,8 +379,8 @@ function TrainingChart({ weeks }: { weeks: WeekSummary[] }) {
                   borderRadius: "8px",
                   color: "#F2F2EF",
                 }}
-                formatter={(value) => [
-                  `${Number(value).toFixed(1)} hours`,
+                                formatter={(value) => [
+                  `${Number(value ?? 0).toFixed(1)} hours`,
                   "Training",
                 ]}
               />
@@ -371,15 +411,15 @@ function TrainingChart({ weeks }: { weeks: WeekSummary[] }) {
   );
 }
 
-function SportDistribution({ week }: { week?: WeekSummary }) {
-  const sports = getSportTotals(week);
+function SportDistribution({ totals }: { totals: Record<SportKey, SportStats> }) {
+  const sports = getSportTotals(totals);
   const totalHours = sports.reduce((sum, sport) => sum + sport.hours, 0);
 
   return (
     <section className="rounded-xl border border-border bg-surface p-5">
       <h2 className="font-semibold">Sport distribution</h2>
       <p className="mt-1 text-sm text-muted">
-        {week ? `Training time · Week of ${formatWeek(week.week_start)}` : "Training time by activity"}
+        Training time · last 28 days
       </p>
 
       {sports.length > 0 ? (
@@ -471,7 +511,6 @@ function FitnessCard({ fitness }: { fitness: Fitness | null }) {
   );
 }
 
-
 function RecoveryCard({ recovery }: { recovery: Recovery }) {
   const metrics = [
     {
@@ -515,7 +554,6 @@ function RecoveryCard({ recovery }: { recovery: Recovery }) {
     </section>
   );
 }
-
 
 function ReadinessCard({ readiness }: { readiness: Readiness }) {
   return (
@@ -561,10 +599,11 @@ function ReadinessCard({ readiness }: { readiness: Readiness }) {
 }
 
 // -----------------------------------------------------------------------------
-// Dashboard
+// Main App
 // -----------------------------------------------------------------------------
 
 function App() {
+  const [activeTab, setActiveTab] = useState<string>("overview");
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -609,147 +648,155 @@ function App() {
     return () => controller.abort();
   }, [refreshKey]);
 
-  const latestWeek = data ? getLatestWeek(data.summary.weeks) : undefined;
-
-  const totalSessions = latestWeek
-    ? Object.values(latestWeek.by_sport).reduce(
-        (sum, sport) => sum + (sport?.sessions ?? 0),
-        0,
-      )
-    : 0;
-
-  const totalDistance = latestWeek
-    ? Object.values(latestWeek.by_sport).reduce(
-        (sum, sport) => sum + (sport?.distance_km ?? 0),
-        0,
-      )
-    : 0;
+  const weeks = data?.summary.weeks ?? [];
+  const sportTotals = totalBySport(weeks);
+  const windowStats = Object.values(sportTotals).reduce(
+    (totals, sport) => ({
+      sessions: totals.sessions + sport.sessions,
+      hours: totals.hours + sport.hours,
+      load: totals.load + sport.load,
+      distance_km: totals.distance_km + sport.distance_km,
+    }),
+    emptySportStats(),
+  );
 
   const metrics = [
     {
       label: "Training time",
-      value: latestWeek ? formatHours(latestWeek.total_hours) : "—",
-      description: "Latest week",
+      value: data ? formatHours(windowStats.hours) : "—",
+      description: "Last 28 days",
       icon: Clock3,
     },
     {
       label: "Activities",
-      value: latestWeek ? String(totalSessions) : "—",
-      description: "Completed sessions · latest week",
+      value: data ? String(windowStats.sessions) : "—",
+      description: "Completed sessions · last 28 days",
       icon: Activity,
     },
     {
       label: "Distance",
-      value: latestWeek ? formatDistance(totalDistance) : "—",
-      description: "Latest week",
+      value: data ? formatDistance(windowStats.distance_km) : "—",
+      description: "Last 28 days",
       icon: Route,
     },
     {
       label: "Training load",
-      value: latestWeek ? String(Math.round(latestWeek.total_load)) : "—",
-      description: "Weekly load",
+      value: data ? String(Math.round(windowStats.load)) : "—",
+      description: "Last 28 days",
       icon: ChartNoAxesCombined,
     },
   ];
 
   return (
     <div className="min-h-screen bg-background text-[#F2F2EF]">
-      <Sidebar />
+      <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
 
       <main className="min-h-screen lg:pl-64">
         <header className="flex h-16 items-center justify-between border-b border-border px-6 lg:px-10">
           <span className="text-sm text-muted">
-            Personal performance / <span className="text-white">Overview</span>
+            Personal performance / 
+            {activeTab === "overview" && <span className="text-white">Overview</span>}
+            {activeTab === "chat" && <span className="text-white">AI Coach</span>}
+            {activeTab === "settings" && <span className="text-white">Settings</span>}
+            {(activeTab === "activities" || activeTab === "analytics" || activeTab === "training") && <span className="text-white">{activeTab.charAt(0).toUpperCase() + activeTab.slice(1)}</span>}
           </span>
 
-          <div className="flex items-center gap-4">
-            <button
-              onClick={() => setRefreshKey((key) => key + 1)}
-              disabled={loading}
-              title="Refresh dashboard"
-              className="text-muted transition hover:text-white disabled:opacity-40"
-            >
-              <RefreshCw size={17} className={loading ? "animate-spin" : ""} />
-            </button>
-            <button className="text-muted transition hover:text-white">
-              <Bell size={19} />
-            </button>
-            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#343A3D]">
-              <UserRound size={16} />
-            </div>
-          </div>
-        </header>
-
-        <div className="mx-auto max-w-[1500px] space-y-8 px-6 py-8 lg:px-10">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <p className="text-xs font-medium uppercase tracking-[0.15em] text-muted">
-                {data ? formatDate(data.as_of) : "PERSONAL PERFORMANCE"}
-              </p>
-              <h1 className="mt-2 text-3xl font-semibold tracking-tight">
-                Overview
-              </h1>
-              <p className="mt-2 text-sm text-muted">
-                Here's how your training is progressing.
-              </p>
-            </div>
-
-            <span className="rounded-lg border border-border bg-surface px-4 py-2.5 text-xs text-muted">
-              Last 28 days
-            </span>
-          </div>
-
-          {loading && !data ? (
-            <div className="flex min-h-72 items-center justify-center gap-3 text-sm text-muted">
-              <RefreshCw size={18} className="animate-spin" />
-              Loading your training data...
-            </div>
-          ) : error && !data ? (
-            <div className="rounded-xl border border-red-400/30 bg-red-400/5 p-6">
-              <h2 className="font-semibold text-red-400">
-                Unable to load dashboard
-              </h2>
-              <p className="mt-2 text-sm text-muted">{error}</p>
+          {activeTab !== "chat" && activeTab !== "settings" && (
+            <div className="flex items-center gap-4">
               <button
                 onClick={() => setRefreshKey((key) => key + 1)}
-                className="mt-5 rounded-lg border border-border px-4 py-2 text-sm hover:bg-[#292E32]"
+                disabled={loading}
+                title="Refresh dashboard"
+                className="text-muted transition hover:text-white disabled:opacity-40"
               >
-                Try again
+                <RefreshCw size={17} className={loading ? "animate-spin" : ""} />
               </button>
+              <button className="text-muted transition hover:text-white">
+                <Bell size={19} />
+              </button>
+              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#343A3D]">
+                <UserRound size={16} />
+              </div>
             </div>
-          ) : data ? (
-            <>
-              {error && (
-                <p className="text-xs text-yellow-400">
-                  Refresh failed. Showing the last successfully loaded data.
+          )}
+        </header>
+
+        {activeTab === "chat" ? (
+          <ChatInterface />
+        ) : activeTab === "settings" ? (
+          <SettingsPanel />
+        ) : (
+          <div className="mx-auto max-w-[1500px] space-y-8 px-6 py-8 lg:px-10">
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <p className="text-xs font-medium uppercase tracking-[0.15em] text-muted">
+                  {data ? formatDate(data.as_of) : "PERSONAL PERFORMANCE"}
                 </p>
-              )}
+                <h1 className="mt-2 text-3xl font-semibold tracking-tight">
+                  Overview
+                </h1>
+                <p className="mt-2 text-sm text-muted">
+                  Here's how your training is progressing.
+                </p>
+              </div>
 
-              <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                {metrics.map((metric) => (
-                  <MetricCard key={metric.label} {...metric} />
-                ))}
-              </section>
+              <span className="rounded-lg border border-border bg-surface px-4 py-2.5 text-xs text-muted">
+                Last 28 days
+              </span>
+            </div>
 
-              <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-                <div className="xl:col-span-2">
-                  <TrainingChart weeks={data.summary.weeks} />
-                </div>
-                <SportDistribution week={latestWeek} />
-              </section>
+            {loading && !data ? (
+              <div className="flex min-h-72 items-center justify-center gap-3 text-sm text-muted">
+                <RefreshCw size={18} className="animate-spin" />
+                Loading your training data...
+              </div>
+            ) : error && !data ? (
+              <div className="rounded-xl border border-red-400/30 bg-red-400/5 p-6">
+                <h2 className="font-semibold text-red-400">
+                  Unable to load dashboard
+                </h2>
+                <p className="mt-2 text-sm text-muted">{error}</p>
+                <button
+                  onClick={() => setRefreshKey((key) => key + 1)}
+                  className="mt-5 rounded-lg border border-border px-4 py-2 text-sm hover:bg-[#292E32]"
+                >
+                  Try again
+                </button>
+              </div>
+            ) : data ? (
+              <>
+                {error && (
+                  <p className="text-xs text-yellow-400">
+                    Refresh failed. Showing the last successfully loaded data.
+                  </p>
+                )}
 
-              <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-                <FitnessCard fitness={data.summary.fitness} />
-                <RecoveryCard recovery={data.summary.recovery} />
-                <ReadinessCard readiness={data.readiness} />
-              </section>
-            </>
-          ) : null}
+                <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  {metrics.map((metric) => (
+                    <MetricCard key={metric.label} {...metric} />
+                  ))}
+                </section>
 
-          <footer className="border-t border-border py-6 text-center text-xs text-muted">
-            TEMPO · PERSONAL PERFORMANCE TRACKING
-          </footer>
-        </div>
+                <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+                  <div className="xl:col-span-2">
+                    <TrainingChart weeks={data.summary.weeks} />
+                  </div>
+                  <SportDistribution totals={sportTotals} />
+                </section>
+
+                <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+                  <FitnessCard fitness={data.summary.fitness} />
+                  <RecoveryCard recovery={data.summary.recovery} />
+                  <ReadinessCard readiness={data.readiness} />
+                </section>
+              </>
+            ) : null}
+
+            <footer className="border-t border-border py-6 text-center text-xs text-muted">
+              TEMPO · PERSONAL PERFORMANCE TRACKING
+            </footer>
+          </div>
+        )}
       </main>
     </div>
   );

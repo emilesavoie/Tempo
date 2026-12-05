@@ -1,0 +1,620 @@
+//! Chat module for AI-powered workout analysis and plan creation.
+//!
+//! Replies come from the Gemini API when `GEMINI_API_KEY` is set. The model can
+//! be overridden with `GEMINI_MODEL` (defaults to `gemini-3.8-flash`). Without
+//! a key the handler explains how to configure it instead of inventing an
+//! answer.
+
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use chrono::Local;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use crate::config::Config;
+use crate::models::Activity;
+use crate::planner;
+use crate::readiness::{Readiness, Verdict};
+use crate::summary::Summary;
+
+const DEFAULT_MODEL: &str = "gemini-3.8-flash";
+const GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+
+/// Sends chat replies over a channel. The HTTP handler currently collects the
+/// chunks and returns one body; the channel keeps the door open for real SSE.
+pub struct ChatHandler {
+    /// `None` until a race and hours schedule have been configured. Nothing is
+    /// assumed in that case; the model is told not to invent a race or volume.
+    config: Option<Config>,
+    api_key: Option<String>,
+    model: String,
+}
+
+impl ChatHandler {
+    pub fn new(config: Option<Config>) -> Self {
+        let api_key = std::env::var("GEMINI_API_KEY")
+            .ok()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
+        let model = std::env::var("GEMINI_MODEL")
+            .ok()
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+
+        Self {
+            config,
+            api_key,
+            model,
+        }
+    }
+
+    /// Produce the reply for `user_query`, enriched with whatever training
+    /// context is available. Errors are reported in-band so the chat UI can
+    /// show them as an assistant message.
+    pub async fn handle_streaming(
+        &self,
+        user_query: String,
+        dashboard_data: Option<(Summary, Readiness)>,
+        activities: &[Activity],
+    ) -> Result<mpsc::Receiver<String>> {
+        let (tx, rx) = mpsc::channel::<String>(32);
+        let system_prompt = self.build_system_prompt(dashboard_data, activities);
+
+        let reply = match &self.api_key {
+            Some(api_key) => match self
+                .call_gemini(api_key, &system_prompt, &user_query)
+                .await
+            {
+                Ok(text) if !text.trim().is_empty() => text,
+                Ok(_) => "The AI Coach returned an empty response. Try rephrasing your question."
+                    .to_string(),
+                Err(err) => format!("The AI Coach request failed: {err:#}"),
+            },
+            None => "AI Coach isn't configured yet. Set GEMINI_API_KEY in the backend \
+                     environment and restart it, then try again."
+                .to_string(),
+        };
+
+        // Send in chunks so a future SSE handler can forward them incrementally.
+        let chars: Vec<char> = reply.chars().collect();
+        let chunk_size = 200;
+        let mut start = 0;
+        while start < chars.len() {
+            let end = (start + chunk_size).min(chars.len());
+            let chunk: String = chars[start..end].iter().collect();
+            if tx.send(chunk).await.is_err() {
+                break;
+            }
+            start = end;
+        }
+
+        Ok(rx)
+    }
+
+    /// Single-turn call to the Gemini `generateContent` endpoint.
+    async fn call_gemini(
+        &self,
+        api_key: &str,
+        system_prompt: &str,
+        user_query: &str,
+    ) -> Result<String> {
+        let url = format!("{GEMINI_ENDPOINT}/{}:generateContent", self.model);
+        let client = reqwest::Client::builder()
+            // Gemini 3 can take a while even with light thinking; the request
+            // used to be cut off at 120s while the model was still generating.
+            .timeout(Duration::from_secs(180))
+            .build()
+            .context("could not build the HTTP client")?;
+
+        let started = std::time::Instant::now();
+        let level = thinking_level(&self.model);
+        let mut reply = post_gemini(
+            &client,
+            &url,
+            api_key,
+            &request_body(system_prompt, user_query, level),
+        )
+        .await?;
+
+        // A model or API version that does not know `thinkingConfig` answers
+        // 400; fall back to the model's default thinking instead of failing.
+        if reply.0 == reqwest::StatusCode::BAD_REQUEST && level.is_some() {
+            eprintln!(
+                "Gemini rejected thinkingConfig, retrying with the model default: {}",
+                truncate(&reply.1, 200)
+            );
+            reply = post_gemini(
+                &client,
+                &url,
+                api_key,
+                &request_body(system_prompt, user_query, None),
+            )
+            .await?;
+        }
+
+        let (status, text) = reply;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Gemini returned {status}: {}",
+                truncate(&text, 300)
+            ));
+        }
+
+        let parsed: GeminiResponse =
+            serde_json::from_str(&text).context("Gemini returned an unexpected response shape")?;
+
+        let answer = extract_answer(parsed)?;
+        eprintln!("AI Coach answered in {:.1}s", started.elapsed().as_secs_f64());
+        Ok(answer)
+    }
+
+    fn build_system_prompt(
+        &self,
+        dashboard_data: Option<(Summary, Readiness)>,
+        activities: &[Activity],
+    ) -> String {
+        let training = match &self.config {
+            Some(cfg) => {
+                let plan = planner::build_plan(cfg, Local::now().date_naive());
+                match plan.weeks.first() {
+                    Some(week) => format!(
+                        "Race: {} on {}. Current phase: {} (target {:.1} h this week).",
+                        cfg.race.name, cfg.race.date, week.phase, week.target_hours
+                    ),
+                    None => format!(
+                        "Race: {} on {}. The race date has passed; no plan is scheduled.",
+                        cfg.race.name, cfg.race.date
+                    ),
+                }
+            }
+            None => "No training config has been set up yet; do not assume a race date or weekly hours."
+                .to_string(),
+        };
+
+        let data = match &dashboard_data {
+            Some((summary, readiness)) => {
+                let fitness = summary
+                    .fitness
+                    .as_ref()
+                    .map(|f| format!("Fitness: CTL={:.1}, ATL={:.1}, TSB={:.1}", f.ctl, f.atl, f.tsb))
+                    .unwrap_or_default();
+
+                let weeks_text = summary
+                    .weeks
+                    .iter()
+                    .take(3)
+                    .map(|w| format!("Week of {}: {}h total", w.week_start, w.total_hours))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                let verdict_str = match readiness.verdict {
+                    Verdict::Go => "GO",
+                    Verdict::Easy => "EASY DAY",
+                    Verdict::Rest => "REST",
+                    Verdict::NoData => "NO DATA",
+                };
+
+                format!(
+                    "Context Data:\nFitness: {}\n{}\nReadiness: {}",
+                    if fitness.is_empty() { "unavailable" } else { &fitness },
+                    weeks_text,
+                    verdict_str
+                )
+            }
+            None => {
+                "Context Data: none available. Use general coaching knowledge and don't invent data."
+                    .to_string()
+            }
+        };
+
+        let workouts = format_recent_activities(activities);
+
+        format!(
+            "You are Tempo AI - a triathlon training coach assistant.\n{training}\n{data}\n{workouts}\n\n\
+             Your role:\n\
+             - Analyze workouts and suggest improvements\n\
+             - Create training plans based on phases (base, build, peak, taper)\n\
+             - Provide feedback on intensity, volume, and recovery\n\
+             - Suggest adjustments based on readiness signals\n\n\
+             The recent workouts above were already fetched from intervals.icu. Analyse \
+             those sessions directly instead of asking the athlete for duration, distance, \
+             load, power, pace or heart rate that is listed. Ask only for what is genuinely \
+             missing, such as how the session felt or what they wanted from it. The first \
+             entry is the athlete's most recent workout: when the athlete asks about \
+             \"my last workout\" (or the last ride, run, ...), analyse that entry. If it \
+             has few or no metrics - a manually logged session, for example - say what is \
+             known about it and ask for the missing specifics, but never push the athlete \
+             to an older session or quietly analyse an older one instead. Use the provided \
+             context when available. Be concise but helpful. Keep answers in plain text \
+             (no markdown tables)."
+        )
+    }
+}
+
+/// The visible answer and the model's reasoning share this budget, so it has
+/// to leave room for both (1024 cut replies off after one heading).
+const MAX_OUTPUT_TOKENS: u32 = 4096;
+
+/// Thinking level for Gemini 3 models: `low` keeps latency and cost down.
+/// `minimal` is not available on every Gemini 3 model, and earlier models
+/// reject `thinkingConfig` outright, hence `None`.
+fn thinking_level(model: &str) -> Option<&'static str> {
+    if model.starts_with("gemini-3") {
+        Some("low")
+    } else {
+        None
+    }
+}
+
+/// Request body for `generateContent`.
+fn request_body(
+    system_prompt: &str,
+    user_query: &str,
+    thinking: Option<&str>,
+) -> serde_json::Value {
+    let mut generation = json!({
+        "temperature": 0.7,
+        "maxOutputTokens": MAX_OUTPUT_TOKENS,
+    });
+    if let Some(level) = thinking {
+        generation["thinkingConfig"] = json!({ "thinkingLevel": level });
+    }
+
+    json!({
+        "systemInstruction": {
+            "parts": [{ "text": system_prompt }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": user_query }]
+        }],
+        "generationConfig": generation,
+    })
+}
+
+/// Sends one request and returns its status with the raw body.
+async fn post_gemini(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+) -> Result<(reqwest::StatusCode, String)> {
+    let response = client
+        .post(url)
+        .header("x-goog-api-key", api_key)
+        .json(body)
+        .send()
+        .await
+        .context("could not reach the Gemini API")?;
+
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .context("could not read the Gemini response")?;
+    Ok((status, text))
+}
+
+/// How many of the most recent workouts are sent to the model: roughly a week
+/// or two of training without bloating the prompt.
+const MAX_RECENT_ACTIVITIES: usize = 10;
+
+/// Newest-first list of the workouts the model can actually talk about. Covers
+/// the same 28-day window the dashboard fetch uses.
+fn format_recent_activities(activities: &[Activity]) -> String {
+    if activities.is_empty() {
+        return "Recent workouts: none available for this period.".to_string();
+    }
+
+    let mut recent: Vec<&Activity> = activities.iter().collect();
+    recent.sort_by(|a, b| b.start_date_local.cmp(&a.start_date_local));
+    recent.truncate(MAX_RECENT_ACTIVITIES);
+
+    let mut text =
+        String::from("Recent workouts, newest first (the first entry is the last workout):");
+    for activity in recent {
+        text.push_str("\n- ");
+        text.push_str(&describe_activity(activity));
+    }
+    text
+}
+
+/// One workout as `2026-11-29 ride "Sugarloaf": 2.0h, 78.4km, load 140, 231W, IF 0.82, HR 142`.
+fn describe_activity(activity: &Activity) -> String {
+    let date = activity
+        .start_date_local
+        .as_deref()
+        .and_then(|stamp| stamp.get(..10))
+        .unwrap_or("unknown date");
+    let sport = activity.kind.as_deref().unwrap_or("activity").to_lowercase();
+
+    let header = match activity.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => format!("{date} {sport} \"{}\"", truncate(name, 40)),
+        None => format!("{date} {sport}"),
+    };
+
+    let mut details: Vec<String> = Vec::new();
+    if let Some(seconds) = activity.moving_time.filter(|s| *s > 0.0) {
+        details.push(format!("{:.1}h", seconds / 3600.0));
+    }
+    if let Some(metres) = activity.distance.filter(|m| *m > 0.0) {
+        details.push(format!("{:.1}km", metres / 1000.0));
+    }
+    if let Some(load) = activity.icu_training_load.filter(|l| *l > 0.0) {
+        details.push(format!("load {load:.0}"));
+    }
+
+    let watts = activity
+        .normalized_watts
+        .or(activity.average_watts)
+        .filter(|w| *w > 0.0);
+    if let Some(watts) = watts {
+        details.push(format!("{watts:.0}W"));
+    }
+    // `icu_intensity` is a percentage of FTP, so 82 becomes IF 0.82.
+    if let Some(intensity_pct) = activity.intensity_pct.filter(|i| *i > 0.0) {
+        details.push(format!("IF {:.2}", intensity_pct / 100.0));
+    }
+    if let Some(hr) = activity.average_heartrate.filter(|h| *h > 0.0) {
+        details.push(format!("HR {hr:.0}"));
+    }
+    // Without power, pace is the useful intensity number (swim per 100 m).
+    if watts.is_none() {
+        if let Some(speed) = activity.average_speed.filter(|s| *s > 0.1) {
+            let swim = sport.contains("swim");
+            let seconds = if swim { 100.0 / speed } else { 1000.0 / speed };
+            let unit = if swim { "100m" } else { "km" };
+            details.push(format!("{} /{unit}", format_pace(seconds)));
+        }
+    }
+
+    if details.is_empty() {
+        // Keep the entry so it still counts as the athlete's latest session;
+        // the model is told not to skip over it.
+        format!("{header}: no metrics recorded (manually logged or unrecorded session)")
+    } else {
+        format!("{header}: {}", details.join(", "))
+    }
+}
+
+/// Text out of a Gemini reply. A reply stopped by the output token limit is
+/// flagged, because it otherwise reads as the model simply going quiet.
+fn extract_answer(parsed: GeminiResponse) -> Result<String> {
+    let candidate = parsed
+        .candidates
+        .and_then(|candidates| candidates.into_iter().next())
+        .ok_or_else(|| anyhow!("Gemini returned no candidates (the prompt may have been blocked)"))?;
+
+    let truncated = candidate.finish_reason.as_deref() == Some("MAX_TOKENS");
+    let mut answer = candidate
+        .content
+        .and_then(|content| content.parts)
+        .map(|parts| {
+            parts
+                .into_iter()
+                .filter_map(|part| part.text)
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+
+    if answer.trim().is_empty() {
+        return Err(anyhow!(
+            "Gemini returned no text (the prompt may have been blocked)"
+        ));
+    }
+    if truncated {
+        answer.push_str(
+            "\n\n[The reply hit the output token limit and was cut off. \
+             Ask for a shorter answer if you need the rest.]",
+        );
+    }
+    Ok(answer)
+}
+
+/// `seconds` as `m:ss`, used for run and swim pace.
+fn format_pace(seconds: f64) -> String {
+    let total = seconds.round().max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    let mut truncated: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        truncated.push('…');
+    }
+    truncated
+}
+
+#[derive(Deserialize)]
+struct GeminiResponse {
+    candidates: Option<Vec<Candidate>>,
+}
+
+#[derive(Deserialize)]
+struct Candidate {
+    content: Option<GeminiContent>,
+    #[serde(rename = "finishReason")]
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GeminiContent {
+    parts: Option<Vec<GeminiPart>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiPart {
+    text: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn activity(date: &str, name: &str, kind: &str) -> Activity {
+        Activity {
+            start_date_local: Some(date.to_string()),
+            name: Some(name.to_string()),
+            kind: Some(kind.to_string()),
+            moving_time: Some(7200.0),
+            distance: Some(78_400.0),
+            icu_training_load: Some(140.0),
+            average_watts: Some(205.0),
+            normalized_watts: Some(231.0),
+            average_heartrate: Some(142.0),
+            average_speed: Some(10.9),
+            intensity_pct: Some(82.0),
+        }
+    }
+
+    #[test]
+    fn ride_lines_carry_power_heart_rate_and_load() {
+        let line = describe_activity(&activity("2026-11-29T08:00:00", "Sugarloaf", "Ride"));
+        assert!(line.starts_with("2026-11-29 ride \"Sugarloaf\""), "{line}");
+        assert!(line.contains("2.0h"), "{line}");
+        assert!(line.contains("78.4km"), "{line}");
+        assert!(line.contains("load 140"), "{line}");
+        assert!(line.contains("231W"), "{line}");
+        assert!(line.contains("IF 0.82"), "{line}");
+        assert!(line.contains("HR 142"), "{line}");
+        // Power is present, so pace is not reported for rides.
+        assert!(!line.contains("/km"), "{line}");
+    }
+
+    #[test]
+    fn runs_fall_back_to_pace_when_there_is_no_power() {
+        let mut run = activity("2026-11-28T07:00:00", "Easy run", "Run");
+        run.average_watts = None;
+        run.normalized_watts = None;
+        run.average_speed = Some(3.125); // 5:20 per km
+        let line = describe_activity(&run);
+        assert!(line.contains("5:20 /km"), "{line}");
+    }
+
+    #[test]
+    fn only_the_ten_most_recent_workouts_are_sent() {
+        let activities: Vec<Activity> = (0..12)
+            .map(|i| {
+                activity(
+                    &format!("2026-11-{:02}T07:00:00", i + 1),
+                    &format!("Session {i}"),
+                    "Run",
+                )
+            })
+            .collect();
+        let text = format_recent_activities(&activities);
+        assert_eq!(text.lines().count(), MAX_RECENT_ACTIVITIES + 1);
+        assert!(text.lines().nth(1).unwrap().contains("2026-11-12"));
+        assert!(!text.contains("2026-11-01"), "{text}");
+        assert!(!text.contains("2026-11-02"), "{text}");
+    }
+
+    #[test]
+    fn missing_activity_fields_do_not_panic() {
+        let bare = Activity {
+            start_date_local: None,
+            name: None,
+            kind: None,
+            moving_time: None,
+            distance: None,
+            icu_training_load: None,
+            average_watts: None,
+            normalized_watts: None,
+            average_heartrate: None,
+            average_speed: None,
+            intensity_pct: None,
+        };
+        assert_eq!(
+            describe_activity(&bare),
+            "unknown date activity: no metrics recorded (manually logged or unrecorded session)"
+        );
+    }
+
+    #[test]
+    fn manual_entry_without_metrics_is_kept_and_labelled() {
+        let mut manual = activity("2026-12-04T18:00:00", "Evening strength", "Workout");
+        manual.moving_time = None;
+        manual.distance = None;
+        manual.icu_training_load = None;
+        manual.average_watts = None;
+        manual.normalized_watts = None;
+        manual.average_heartrate = None;
+        manual.average_speed = None;
+        manual.intensity_pct = None;
+
+        let line = describe_activity(&manual);
+        assert!(line.starts_with("2026-12-04 workout \"Evening strength\""), "{line}");
+        assert!(line.contains("no metrics recorded"), "{line}");
+    }
+
+    #[test]
+    fn the_workout_list_says_which_entry_is_the_latest() {
+        let activities = vec![
+            activity("2026-12-03T07:00:00", "Sherbrooke Running", "Run"),
+            activity("2026-12-04T18:00:00", "Evening strength", "Workout"),
+        ];
+        let text = format_recent_activities(&activities);
+        assert!(text.contains("the first entry is the last workout"), "{text}");
+        assert!(text.lines().nth(1).unwrap().contains("2026-12-04"), "{text}");
+    }
+
+    #[test]
+    fn truncated_replies_are_flagged_as_cut_off() {
+        let parsed: GeminiResponse = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"text":"Workout Breakdown:"}]},"finishReason":"MAX_TOKENS"}]}"#,
+        )
+        .unwrap();
+        let answer = extract_answer(parsed).unwrap();
+        assert!(answer.starts_with("Workout Breakdown:"), "{answer}");
+        assert!(answer.contains("token limit"), "{answer}");
+    }
+
+    #[test]
+    fn gemini_three_requests_ask_for_low_thinking() {
+        let body = request_body("sys", "q", thinking_level(DEFAULT_MODEL));
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "low"
+        );
+        assert_eq!(
+            body["generationConfig"]["maxOutputTokens"],
+            MAX_OUTPUT_TOKENS
+        );
+    }
+
+    #[test]
+    fn earlier_models_do_not_get_a_thinking_config() {
+        let body = request_body("sys", "q", thinking_level("gemini-2.5-flash"));
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn complete_replies_are_returned_unchanged() {
+        let parsed: GeminiResponse = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"text":"Nice ride."}]},"finishReason":"STOP"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_answer(parsed).unwrap(), "Nice ride.");
+    }
+
+    #[test]
+    fn the_prompt_points_at_the_newest_workout() {
+        let handler = ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+        };
+        let activities = vec![activity(
+            "2026-12-03T07:00:00",
+            "Sherbrooke Running",
+            "Run",
+        )];
+        let prompt = handler.build_system_prompt(None, &activities);
+        assert!(prompt.contains("most recent workout"), "{prompt}");
+        assert!(prompt.contains("never push the athlete"), "{prompt}");
+    }
+}

@@ -5,15 +5,14 @@ services:
       dockerfile: Dockerfile
       target: tempo-runtime
     ports:
-      - "${BACKEND_PORT:-3000}:3000"
       - "${FRONTEND_PORT:-8080}:8080"
+      - "${BACKEND_PORT:-3000}:3000"
+    # Secrets and API keys are injected from the host .env file.
+    env_file:
+      - ${ENV_FILE:-.env}
     volumes:
-      # .env is read at runtime and never baked into the image
-      - ./.env:/app/.env:ro
-      # Uncomment if the backend should use your personal config:
-      # - ./tricoach.toml:/app/tricoach.toml:ro
-      # NOTE: do not mount ./dist here. The built frontend is already inside
-      # the image at /app/dist, and a mount would hide it behind an empty folder.
+      # Saved settings (PUT /api/config) persist here, not in the image.
+      - tempo-config:/app/config
     environment:
       - BACKEND_HOST=0.0.0.0
       - BACKEND_PORT=3000
@@ -23,4 +22,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 40s
+      start_period: 15s
+
+volumes:
+  tempo-config:

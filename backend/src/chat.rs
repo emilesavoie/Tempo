@@ -1,11 +1,16 @@
-//! Chat module for AI-powered workout analysis and plan creation
-//! 
-//! This module handles streaming chat responses powered by an LLM (or placeholder).
-//! It can optionally enrich responses with intervals.icu data.
+//! Chat module for AI-powered workout analysis and plan creation.
+//!
+//! Replies come from the Gemini API when `GEMINI_API_KEY` is set. The model can
+//! be overridden with `GEMINI_MODEL` (defaults to `gemini-3.8-flash`). Without
+//! a key the handler explains how to configure it instead of inventing an
+//! answer.
 
-use anyhow::Result;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
 use chrono::Local;
-use serde::Serialize;
+use serde::Deserialize;
+use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::config::Config;
@@ -13,71 +18,148 @@ use crate::planner;
 use crate::readiness::{Readiness, Verdict};
 use crate::summary::Summary;
 
-/// A single chat message (user query or AI response)
-#[derive(Debug)]
-pub struct ChatMessage {
-    pub role: String, // "user" or "assistant"
-    pub content: String,
-}
+const DEFAULT_MODEL: &str = "gemini-3.8-flash";
+const GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
-impl Serialize for ChatMessage {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("role", &self.role)?;
-        map.serialize_entry("content", &self.content)?;
-        map.end()
-    }
-}
-
-/// Simple streaming chat handler using SSE format
+/// Sends chat replies over a channel. The HTTP handler currently collects the
+/// chunks and returns one body; the channel keeps the door open for real SSE.
 pub struct ChatHandler {
     /// `None` until a race and hours schedule have been configured. Nothing is
     /// assumed in that case; the model is told not to invent a race or volume.
     config: Option<Config>,
+    api_key: Option<String>,
+    model: String,
 }
 
 impl ChatHandler {
     pub fn new(config: Option<Config>) -> Self {
-        Self { config }
+        let api_key = std::env::var("GEMINI_API_KEY")
+            .ok()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
+        let model = std::env::var("GEMINI_MODEL")
+            .ok()
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+
+        Self {
+            config,
+            api_key,
+            model,
+        }
     }
 
-    /// Handle a streaming chat request with SSE
+    /// Produce the reply for `user_query`, enriched with whatever training
+    /// context is available. Errors are reported in-band so the chat UI can
+    /// show them as an assistant message.
     pub async fn handle_streaming(
         &self,
         user_query: String,
         dashboard_data: Option<(Summary, Readiness)>,
     ) -> Result<mpsc::Receiver<String>> {
         let (tx, rx) = mpsc::channel::<String>(32);
+        let system_prompt = self.build_system_prompt(dashboard_data);
 
-        // Build the system prompt based on context
-        let system_prompt = self.build_system_prompt(dashboard_data)?;
+        let reply = match &self.api_key {
+            Some(api_key) => match self
+                .call_gemini(api_key, &system_prompt, &user_query)
+                .await
+            {
+                Ok(text) if !text.trim().is_empty() => text,
+                Ok(_) => "The AI Coach returned an empty response. Try rephrasing your question."
+                    .to_string(),
+                Err(err) => format!("The AI Coach request failed: {err:#}"),
+            },
+            None => "AI Coach isn't configured yet. Set GEMINI_API_KEY in the backend \
+                     environment and restart it, then try again."
+                .to_string(),
+        };
 
-        // Simulate streaming response (in production, this would be actual LLM streaming)
-        let response = self.generate_placeholder_response(&system_prompt, &user_query);
-        
-        let mut chars: Vec<char> = response.chars().collect();
-        let chunk_size = 50;
-        
-        for i in (0..chars.len()).step_by(chunk_size) {
-            let end = (i + chunk_size).min(chars.len());
-            let chunk: String = chars[i..end].iter().collect();
-            
-            if !chunk.is_empty() {
-                tx.send(chunk.clone()).await?;
+        // Send in chunks so a future SSE handler can forward them incrementally.
+        let chars: Vec<char> = reply.chars().collect();
+        let chunk_size = 200;
+        let mut start = 0;
+        while start < chars.len() {
+            let end = (start + chunk_size).min(chars.len());
+            let chunk: String = chars[start..end].iter().collect();
+            if tx.send(chunk).await.is_err() {
+                break;
             }
+            start = end;
         }
 
         Ok(rx)
     }
 
-    fn build_system_prompt(
+    /// Single-turn call to the Gemini `generateContent` endpoint.
+    async fn call_gemini(
         &self,
-        dashboard_data: Option<(Summary, Readiness)>,
+        api_key: &str,
+        system_prompt: &str,
+        user_query: &str,
     ) -> Result<String> {
+        let url = format!("{GEMINI_ENDPOINT}/{}:generateContent", self.model);
+        let body = json!({
+            "systemInstruction": {
+                "parts": [{ "text": system_prompt }]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": user_query }]
+            }],
+            "generationConfig": {
+                "temperature": 0.7,
+                "maxOutputTokens": 1024
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .context("could not build the HTTP client")?;
+
+        let response = client
+            .post(&url)
+            .header("x-goog-api-key", api_key)
+            .json(&body)
+            .send()
+            .await
+            .context("could not reach the Gemini API")?;
+
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .context("could not read the Gemini response")?;
+
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Gemini returned {status}: {}",
+                truncate(&text, 300)
+            ));
+        }
+
+        let parsed: GeminiResponse =
+            serde_json::from_str(&text).context("Gemini returned an unexpected response shape")?;
+
+        parsed
+            .candidates
+            .and_then(|candidates| candidates.into_iter().next())
+            .and_then(|candidate| candidate.content)
+            .and_then(|content| content.parts)
+            .map(|parts| {
+                parts
+                    .into_iter()
+                    .filter_map(|part| part.text)
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .filter(|answer| !answer.trim().is_empty())
+            .ok_or_else(|| anyhow!("Gemini returned no text (the prompt may have been blocked)"))
+    }
+
+    fn build_system_prompt(&self, dashboard_data: Option<(Summary, Readiness)>) -> String {
         let training = match &self.config {
             Some(cfg) => {
                 let plan = planner::build_plan(cfg, Local::now().date_naive());
@@ -98,17 +180,17 @@ impl ChatHandler {
 
         let data = match &dashboard_data {
             Some((summary, readiness)) => {
-                let fitness = summary.fitness.as_ref().map(|f| format!(
-                    "Fitness: CTL={:.1}, ATL={:.1}, TSB={:.1}", 
-                    f.ctl, f.atl, f.tsb
-                )).unwrap_or_default();
-                
+                let fitness = summary
+                    .fitness
+                    .as_ref()
+                    .map(|f| format!("Fitness: CTL={:.1}, ATL={:.1}, TSB={:.1}", f.ctl, f.atl, f.tsb))
+                    .unwrap_or_default();
+
                 let weeks_text = summary
                     .weeks
                     .iter()
                     .take(3)
-                    .map(|w| format!("Week of {}: {}h total", 
-                        w.week_start.to_string(), w.total_hours))
+                    .map(|w| format!("Week of {}: {}h total", w.week_start, w.total_hours))
                     .collect::<Vec<_>>()
                     .join(", ");
 
@@ -120,78 +202,55 @@ impl ChatHandler {
                 };
 
                 format!(
-                    "Context Data:\nFitness:{}\n{}\n{}",
-                    if !fitness.is_empty() { &fitness } else { "" },
+                    "Context Data:\nFitness: {}\n{}\nReadiness: {}",
+                    if fitness.is_empty() { "unavailable" } else { &fitness },
                     weeks_text,
                     verdict_str
                 )
             }
-            None => "Context Data: Use available training history and best guesses. Don't invent data.".to_string(),
+            None => {
+                "Context Data: none available. Use general coaching knowledge and don't invent data."
+                    .to_string()
+            }
         };
 
-        Ok(format!(
-            "You are Tempo AI - a triathlon training coach assistant.\n{training}\n{data}\n\nYour role:\n- Analyze workouts and suggest improvements\n- Create training plans based on phases (base, build, peak, taper)\n- Provide feedback on intensity, volume, and recovery\n- Suggest adjustments based on readiness signals\n\nUse the provided context when available. Be concise but helpful."
-        ))
+        format!(
+            "You are Tempo AI - a triathlon training coach assistant.\n{training}\n{data}\n\n\
+             Your role:\n\
+             - Analyze workouts and suggest improvements\n\
+             - Create training plans based on phases (base, build, peak, taper)\n\
+             - Provide feedback on intensity, volume, and recovery\n\
+             - Suggest adjustments based on readiness signals\n\n\
+             Use the provided context when available. Be concise but helpful. \
+             Keep answers in plain text (no markdown tables)."
+        )
     }
+}
 
-    fn generate_placeholder_response(&self, system_prompt: &str, user_query: &str) -> String {
-        let query_lower = user_query.to_lowercase();
-
-        if query_lower.contains("plan") || query_lower.contains("weeks") {
-            self.plan_suggestion().to_string()
-        } else if query_lower.contains("workout") || query_lower.contains("session") {
-            self.workout_analysis().to_string()
-        } else if query_lower.contains("recovery") || query_lower.contains("rest") {
-            self.recovery_advice().to_string()
-        } else if query_lower.contains("swim") {
-            self.swim_advice().to_string()
-        } else if query_lower.contains("cycle") || query_lower.contains("ride") {
-            self.cycle_advice().to_string()
-        } else if query_lower.contains("run") {
-            self.run_advice().to_string()
-        } else {
-            self.general_response().to_string()
-        }
+fn truncate(text: &str, max: usize) -> String {
+    let mut truncated: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        truncated.push('…');
     }
+    truncated
+}
 
-    fn plan_suggestion(&self) -> String {
-        "Based on your training phases, here are some suggestions:\n\n"
-            .to_string()
-            .repeat(2) 
-            .trim()
-            .to_string() + "\n\n- Focus on phase-appropriate workloads\n- Ensure 4-week cycles follow the recovery pattern\n- Taper weeks should reduce to 60% and 40%\n\nWhat specific week would you like help with?"
-    }
+#[derive(Deserialize)]
+struct GeminiResponse {
+    candidates: Option<Vec<Candidate>>,
+}
 
-    fn workout_analysis(&self) -> String {
-        "I'd be happy to analyze your workout! Please provide:\n\n"
-            .to_string()
-            .repeat(2) + "\n- Activity type (swim, cycle, run)\n- Duration and intensity\n- Key metrics (power, pace, heart rate)\n- Your goals for this session\n\nFor example: '3hr cycling brick at 75% FTP with 1x10 min intervals at 105%'"
-    }
+#[derive(Deserialize)]
+struct Candidate {
+    content: Option<GeminiContent>,
+}
 
-    fn recovery_advice(&self) -> String {
-        "Recovery is crucial for progress. Consider:\n\n"
-            .to_string()
-            .repeat(2) + "\n- Sleep quality (aim for 7-9 hours)\n- Nutrition timing post-workout\n- Active recovery on easy days\n- When to take complete rest days\n\nYour readiness data will help determine the right balance."
-    }
+#[derive(Deserialize)]
+struct GeminiContent {
+    parts: Option<Vec<GeminiPart>>,
+}
 
-    fn swim_advice(&self) -> String {
-        "Swimming Focus:\n- Technique drills before intervals\n- Core engagement for efficiency\n- Turn optimization\n- Open water navigation skills"
-            .to_string()
-    }
-
-    fn cycle_advice(&self) -> String {
-        "Cycling Focus:\n- Form check: hip-to-elbow alignment\n- Cadence vs. resistance balance\n- Hill work and power development\n- Brick session preparation after swimming"
-            .to_string()
-    }
-
-    fn run_advice(&self) -> String {
-        "Running Focus:\n- Run-walk recovery integration\n- Stride frequency monitoring\n- Cadence adjustments\n- Hill repeats for fitness"
-            .to_string()
-    }
-
-    fn general_response(&self) -> String {
-        "I'm here to help with your triathlon training! I can assist with:\n\n"
-            .to_string()
-            .repeat(2) + "\n1. Creating weekly training plans\n2. Analyzing workout quality and intensity\n3. Adjusting based on readiness signals\n4. Suggesting recovery strategies\n5. Race-specific periodization\n6. Addressing common triathlon questions\n\nWhat would you like to work on today?"
-    }
+#[derive(Deserialize)]
+struct GeminiPart {
+    text: Option<String>,
 }

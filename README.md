@@ -1,179 +1,223 @@
 # Tempo - Triathlon Training Dashboard
 
-Track your triathlon training with data-driven insights from intervals.icu, now featuring an AI Coach chat interface for workout analysis and plan creation.
+Track triathlon training from [intervals.icu](https://intervals.icu/) with a
+readiness signal, a deterministic season plan, editable settings, and an AI
+coach powered by Gemini.
 
 ## Features
 
-### Dashboard (Overview)
-- **Training Metrics**: Time, activities, distance, load for latest week
-- **Charts**: Weekly volume bar chart, sport distribution
-- **Fitness Indicators**: CTL/ATL/TSB fitness metrics
-- **Recovery Data**: Resting HR, sleep tracking
-- **Readiness Signal**: GO / CAUTION / REST verdict
+### Dashboard
+- Weekly training time, sessions, distance and load
+- Volume chart and sport distribution
+- Fitness indicators (CTL / ATL / TSB)
+- Recovery data (resting HR, sleep)
+- Readiness verdict: GO / EASY / REST
 
-### AI Coach (NEW!)
-Click "AI Coach" in the sidebar to access a chat interface that can:
+### Settings
+Edit race, weekly available hours, weekly rhythm (gym days, swim sessions,
+long bike/run days, rest days) and the weekly ramp cap. Changes are validated
+by the backend and written to `tricoach.toml`.
 
-1. **Analyze Workouts** - Get feedback on training sessions
-2. **Create Plans** - Generate weekly schedules based on phases
-3. **Provide Tips** - Swim, cycle, run technique suggestions
-4. **Suggest Recovery** - Advice when rest is needed
-5. **Phase Guidance** - Base/build/peak/taper recommendations
+### AI Coach
+Ask about training volume, workouts, recovery or periodization. The backend
+sends the question, the current plan context and recent dashboard data to the
+Gemini API, then returns the answer to the chat UI.
 
 ## Architecture
 
 ```
 Tempo/
-├── backend/           # Rust + Axum server
+├── backend/                    # Rust + Axum API
 │   ├── src/
-│   │   ├── chat.rs    # NEW: AI chat handler
-│   │   ├── api/mod.rs # API routes including /api/chat/stream
-│   │   ├── main.rs    # CLI and server entrypoint
-│   │   └── ...        # Existing modules (planner, readiness, etc.)
+│   │   ├── api/mod.rs          # HTTP routes (dashboard, config, chat)
+│   │   ├── chat.rs             # Gemini-backed coach
+│   │   ├── config.rs           # tricoach.toml load / save / validate
+│   │   ├── planner.rs          # season skeleton (phase + hours)
+│   │   ├── readiness.rs        # GO / EASY / REST rules
+│   │   └── ...
 │   └── Cargo.toml
-├── frontend/          # React 19 + Vite app
-│   ├── src/
-│   │   ├── App.tsx    # Updated with tab navigation + ChatInterface
-│   │   └── chat/
-│   │       └── ChatInterface.tsx  # NEW: Chat UI component
-│   ├── index.html     # Updated title
-│   └── package.json   # Added @tabler/icons-react
-└── tempo-start.sh     # Startup script
+├── frontend/                   # React 19 + TypeScript + Vite
+│   └── src/
+│       ├── App.tsx             # dashboard shell and navigation
+│       ├── chat/ChatInterface.tsx
+│       └── settings/SettingsPanel.tsx
+├── nginx.conf                  # container frontend + /api proxy
+├── Dockerfile
+└── docker-compose.yml
 ```
 
-## Getting Started
+## Requirements
 
-### Environment Setup
+- Rust with a 2021-edition toolchain (`cargo`)
+- Node.js 20.19+ or 22.12+ and npm (Vite 8)
+- An intervals.icu API key
+- Optional: a Gemini API key for the AI Coach
 
-Create `.env` in the `backend/` directory:
+## Configuration
+
+Copy the template and fill in your key:
 
 ```bash
-INTERVALS_API_KEY=your_api_key_here
-INTERVALS_ATHLETE_ID=0  # or your athlete ID
+cp .env.example .env
 ```
 
-Get an API key from [intervals.icu](https://intervals.icu/)
+| Variable | Purpose |
+|---|---|
+| `INTERVALS_API_KEY` | intervals.icu API key (required for dashboard data) |
+| `INTERVALS_ATHLETE_ID` | Athlete ID; `0` means the key's owner |
+| `DASHBOARD_DAYS` | Days of history to fetch (default 28) |
+| `BACKEND_HOST` / `BACKEND_PORT` | Backend bind address (default `127.0.0.1:3000`) |
+| `GEMINI_API_KEY` | Optional; enables the AI Coach |
+| `GEMINI_MODEL` | Optional; defaults to `gemini-3.8-flash` |
 
-### Start the Application
+The training plan lives in `tricoach.toml` at the repo root (copy from
+`tricoach.example.toml`). The Settings panel creates or updates this file.
 
-From the Tempo root directory:
+## Run Locally
+
+The app is two processes: the Rust API on port 3000 and the Vite dev server on
+port 5173, which proxies `/api` to the API.
+
+### 1. Configure the environment
 
 ```bash
-chmod +x tempo-start.sh
-./tempo-start.sh
+cp .env.example .env
 ```
 
-This starts both backend (port 3000) and frontend dev server (port 5173).
+Edit `.env` and set at least:
 
-### Manual Startup
+- `INTERVALS_API_KEY` - intervals.icu -> Settings -> Developer Settings
+- `GEMINI_API_KEY` - optional, enables the AI Coach
+  (https://aistudio.google.com/apikey)
+- `GEMINI_MODEL` - optional, defaults to `gemini-3.8-flash`
 
-#### Backend
+`INTERVALS_ATHLETE_ID=0` means "the athlete that owns the key". The backend
+reads these from its process environment, so export them before starting it;
+after editing `.env`, restart the backend.
+
+### 2. Optional: create the plan config
+
 ```bash
-cd backend
-export INTERVALS_API_KEY=your_key
-cargo run -- serve --host 127.0.0.1 --port 3000
+cp tricoach.example.toml tricoach.toml
 ```
 
-#### Frontend
+Skippable: the Settings tab creates `tricoach.toml` the first time you save.
+With no config the dashboard still works, but there is no plan and the AI Coach
+is told not to assume a race.
+
+### 3. Start the backend
+
+Run from the repo root so the default `--config tricoach.toml` resolves there:
+
+```bash
+set -a; . ./.env; set +a
+cargo run --manifest-path backend/Cargo.toml -- serve --host 127.0.0.1 --port 3000
+```
+
+It is ready when `curl http://127.0.0.1:3000/health` returns
+`{"status":"ok"}`.
+
+### 4. Start the frontend
+
+In a second terminal:
+
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-Then visit http://localhost:5173 and click "AI Coach" in the sidebar.
+Open http://localhost:5173.
 
-## Chat Interface Usage
+### 5. Use it
 
-1. Click **"AI Coach"** in the left sidebar
-2. Type your question, e.g.:
-   - *"Analyze my recent training volume"*
-   - *"Suggest a base phase workout"*
-   - *"How can I improve my cycling power?"*
-   - *"What should I focus on in peak phase?"*
+- **Dashboard** - weekly volume, fitness and readiness from intervals.icu
+- **Settings** - save race, weekly hours, rhythm and ramp cap; validated by the
+  backend and written to `tricoach.toml` through `PUT /api/config`
+- **AI Coach** - ask a question; needs `GEMINI_API_KEY` in the backend
+  environment
 
-The AI Coach provides:
-- Context-aware responses based on your intervals.icu data (when API is configured)
-- Workout-specific advice for swim/cycle/run sessions
-- Phase-appropriate training suggestions
-- Recovery and readiness guidance
+Ctrl+C stops each process.
 
-## Integration with LLM APIs
+### If something does not start
 
-### Option 1: Using OpenAI / Anthropic
+| Symptom | Cause |
+|---|---|
+| `Address already in use` | Port 3000 (backend), 5173 (Vite) or 8080 (Docker) is taken. Stop the other process or pass `--port`. |
+| Dashboard shows a 401 or "Failed to fetch" | `INTERVALS_API_KEY` is missing, wrong, or not exported into the backend's environment. |
+| AI Coach says it is not configured | `GEMINI_API_KEY` is empty in the backend's environment; add it to `.env` and restart the backend. |
 
-Modify `backend/src/chat.rs` to call an actual LLM API. Example snippet:
+## Run with Docker
 
-```rust
-pub async fn handle_streaming(
-    &self,
-    user_query: String,
-    dashboard_data: Option<(Summary, Readiness)>,
-) -> Result<mpsc::Sender<String>> {
-    // Build context from dashboard data
-    let context = self.build_system_prompt(dashboard_data)?;
-    
-    // Call your LLM API here
-    // ...
-    
-    Ok(tx)
-}
+One container runs both the API and nginx:
+
+```bash
+cp .env.example .env      # then edit it
+docker compose up -d --build
+# or: ./tempo-start.sh --build
 ```
 
-### Option 2: Self-hosted Models
+| URL | Purpose |
+|---|---|
+| http://localhost:8080 | App (nginx serves the built frontend and proxies `/api`) |
+| http://localhost:3000 | Backend API directly |
 
-Connect to local models like Ollama, LM Studio, or vLLM via HTTP streaming.
+Both host ports must be free; override the host side with `FRONTEND_PORT` /
+`BACKEND_PORT` if they are not. Saved settings are stored in the `tempo-config`
+named volume at `/app/config/tricoach.toml`, so they survive container
+restarts. See [DEPLOYMENT.md](DEPLOYMENT.md) for logs and troubleshooting.
 
-## Configuration
+## AI Coach
 
-- `/home/user/Tempo/backend/src/tricoach.toml.example` - Example training config
-- `/home/user/Tempo/backend/tricoach.toml` - Your race and training schedule
+`POST /api/chat/stream` accepts `{"query": "..."}`. When `GEMINI_API_KEY` is
+set, the backend calls Gemini's `generateContent` endpoint and returns the
+answer as one text body (the route name is historical; it is not SSE). Without
+a key the reply explains how to configure one.
 
-The chat AI uses this config to generate periodization-appropriate advice.
+The prompt includes the configured race, current phase and target hours, plus
+recent fitness, weekly volume and readiness when available.
 
-## API Endpoints
+## CLI
+
+Run from the repo root with `cargo run --manifest-path backend/Cargo.toml --`:
+
+```bash
+# Weekly summary from intervals.icu
+cargo run --manifest-path backend/Cargo.toml -- summary --days 28
+
+# Rules-based readiness check
+cargo run --manifest-path backend/Cargo.toml -- readiness
+
+# Season skeleton (no network needed)
+cargo run --manifest-path backend/Cargo.toml -- plan
+
+# Check calendar write access with a labelled test workout
+cargo run --manifest-path backend/Cargo.toml -- write-test
+```
+
+## API
 
 | Endpoint | Method | Description |
-|----------|--------|-------------|
+|---|---|---|
 | `/health` | GET | Health check |
 | `/api/dashboard?days=28` | GET | Training data from intervals.icu |
-| `/api/chat/stream` | POST | Stream AI chat responses (SSE) |
+| `/api/config` | GET | Current config, or `null` if none exists |
+| `/api/config` | PUT | Validate, persist and apply a config |
+| `/api/chat/stream` | POST | AI Coach reply (plain text body) |
+
+## Development Checks
+
+```bash
+cd backend && cargo test
+cd frontend && npm run build && npm run lint
+```
 
 ## Tech Stack
 
-- **Backend**: Rust, Axum web framework, Tokio async runtime
-- **Frontend**: React 19, TypeScript, Tailwind CSS, Vite
-- **Data Visualization**: Recharts for dashboard charts
-- **AI Chat**: Placeholder responses (easy to replace with real LLM)
-
-## Development
-
-### Running in Debug Mode
-
-```bash
-# Backend - watch mode
-cd backend && cargo watch -x 'run -- serve'
-
-# Frontend - automatic rebuild
-cd frontend && npm run dev
-```
-
-### Build for Production
-
-```bash
-# Backend - release build
-cargo build --release
-
-# Frontend
-cd frontend && npm run build
-```
-
-Production frontend serves from `/dist` directory.
+- **Backend**: Rust, Axum, Tokio, reqwest
+- **Frontend**: React 19, TypeScript, Tailwind CSS 4, Vite, Recharts
+- **AI**: Google Gemini (`generateContent`)
 
 ## License
 
-Proprietary software. See LICENSE file for details.
-
----
-
-**Happy training! 🏊‍♂️🚴‍♂️🏃‍♂️**
+Proprietary software. See [LICENSE](LICENSE).

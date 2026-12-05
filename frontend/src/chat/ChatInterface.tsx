@@ -39,58 +39,58 @@ function ChatInterface() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  // Generate placeholder response when no API (fallback)
-  const getPlaceholderResponse = (query: string): string => {
-    const lower = query.toLowerCase();
-    
-    if (lower.includes("plan") || lower.includes("week")) {
-      return "Here's a sample weekly plan based on your training phases:\n\n- **Monday-Tuesday**: 2h base swim, technique focus\n- **Wednesday**: Rest or active recovery\n- **Thursday**: 6-8h brick session (long ride + run)\n- **Friday**: Intervals - 4 x 10 min at threshold\n- **Saturday**: Long ride (2-3 hours) + short run\n- **Sunday**: Easy swim + mobility work\n\nAdjust intensity based on your CTL/ATL and readiness signals.";
-    } else if (lower.includes("analyze") || lower.includes("workout")) {
-      return "To provide detailed analysis, I'd need:\n\n- Activity type and duration\n- Key metrics (power, pace, heart rate)\n- Your goals for this session\n\nFor example: '3hr cycling brick at 75% FTP with intervals'\n\nIn the meantime, here are some general tips:\n- Keep intensity zones accurate\n- Warm up before intervals\n- Include technique drills early in sessions";
-    } else if (lower.includes("swim")) {
-      return "Swimming Focus Areas:\n\n1. **Technique Drills** - 15 min before main sets\n2. **Core Engagement** - Maintain rotation and body position\n3. **Turns & Flip Turns** - Optimize efficiency gains\n4. **Open Water Skills** - Navigate with confidence\n\nTry: 500m drill set (kickboard, scull, catch-up) + 1k structured swim";
-    } else if (lower.includes("cycle") || lower.includes("ride")) {
-      return "Cycling Focus:\n\n1. **Form Check** - Hip-to-elbow alignment, relaxed shoulders\n2. **Cadence vs Resistance** - Balance between speed and power\n3. **Hill Work** - Power development on gradients\n4. **Brick Prep** - Prepare for run transition after swim\n\nSample: 80 min warm-up (Zone 2) + 1x25min at threshold";
-    } else if (lower.includes("run")) {
-      return "Running Focus:\n\n1. **Recovery Runs** - Keep easy, enjoy the flow\n2. **Stride Frequency** - Monitor cadence with watch\n3. **Hill Intervals** - Build strength and VO2max\n4. **Form Check** - Post-run: was it sustainable?\n\nSample: 6 x 800m at goal pace, full recovery between";
-    } else if (lower.includes("recovery") || lower.includes("rest")) {
-      return "Recovery Strategy:\n\n1. **Sleep Quality** - Aim for 7-9 hours consistently\n2. **Post-Workout Nutrition** - Protein + carbs within 30 min\n3. **Active Recovery** - Light swim/walk on rest days\n4. **Rest Days** - When TSB is dropping < -15, consider complete rest\n\nSigns you need recovery:\n- Elevated resting HR (> baseline + 10 bpm)\n- Poor sleep quality\n- Motivation to train is low";
-    } else {
-      return "I'm here to help with your triathlon training! I can assist with:\n\n1. **Creating weekly training plans**\n2. **Analyzing workout quality and intensity**\n3. **Adjusting based on readiness signals**\n4. **Suggesting recovery strategies**\n5. **Race-specific periodization**\n6. **Addressing common triathlon questions**\n\nWhat would you like to work on today?\n\n*Try asking about: swim technique, cycling form, run intervals, or your weekly plan*"
-    }
+  const appendMessage = (role: ChatMessage["role"], content: string) => {
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `${Date.now()}-${role}`,
+        role,
+        content,
+        timestamp: new Date(),
+      },
+    ]);
   };
 
-  // Fallback: if we don't have streaming, generate immediate response
-  const handleSendMessageWithFallback = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inputValue.trim()) return;
+  // Send the question to the backend, which talks to Gemini when configured.
+  const sendMessage = async (raw: string) => {
+    const text = raw.trim();
+    if (!text || isTyping) return;
 
-    const userMessage: ChatMessage = {
-      id: Date.now().toString(),
-      role: "user",
-      content: inputValue.trim(),
-      timestamp: new Date(),
-    };
-
-    setMessages((prev) => [...prev, userMessage]);
+    appendMessage("user", text);
     setInputValue("");
     setIsTyping(true);
 
-    // Simulate thinking delay then show placeholder response
-    await new Promise(resolve => setTimeout(resolve, 500));
-    
-    const assistantMessage: ChatMessage = {
-      id: (Date.now() + 1).toString(),
-      role: "assistant",
-      content: getPlaceholderResponse(inputValue),
-      timestamp: new Date(),
-    };
+    try {
+      const response = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: text }),
+      });
 
-    setMessages((prev) => [...prev, assistantMessage]);
-    setIsTyping(false);
+      const reply = await response.text();
+
+      if (!response.ok) {
+        throw new Error(reply || `Request failed with status ${response.status}`);
+      }
+
+      appendMessage("assistant", reply);
+    } catch (err) {
+      appendMessage(
+        "assistant",
+        err instanceof Error
+          ? `I couldn't reach the AI Coach: ${err.message}`
+          : "I couldn't reach the AI Coach. Check that the backend is running.",
+      );
+    } finally {
+      setIsTyping(false);
+    }
   };
 
-  // Use fallback handler (no actual API call for demo)
+  const handleSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    void sendMessage(inputValue);
+  };
+
   return (
     <div className="flex h-full flex-col bg-[#151719]">
       <header className="border-b border-border px-6 py-4">
@@ -157,35 +157,30 @@ function ChatInterface() {
                 <div className="flex items-center gap-2">
                   <Clock3 size={16} className="text-muted" />
                   <span className="text-sm text-muted animate-pulse">
-                    {isTyping ? "Thinking..." : ""}
+                    Thinking...
                   </span>
                 </div>
               </div>
             </div>
           )}
 
-          {messages.length > 0 && messages[messages.length - 1].role === "assistant" && (
-            <div className="flex items-center justify-between border-t border-border pt-4">
-              <p className="text-xs text-muted">End of conversation</p>
-              
-              {/* Clear conversation button could go here */}
-            </div>
-          )}
+          <div ref={messagesEndRef} />
         </div>
       </div>
 
       {messages.length === 0 && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-6">
-          <div className="mb-4 rounded-full bg-[#292E32]/50 p-4">
-            <Bot size={48} className="text-muted" />
-          </div>
-          <h2 className="text-lg font-medium">Welcome to Tempo AI Coach</h2>
-          <p className="mt-2 text-sm text-muted max-w-md">
-            Ask me anything about your triathlon training, from workout plans to recovery tips.
-          </p>
+        <div className="border-t border-border px-6 py-6">
+          <div className="mx-auto flex w-full max-w-xl flex-col items-center text-center">
+            <div className="mb-4 rounded-full bg-[#292E32]/50 p-4">
+              <Bot size={40} className="text-muted" />
+            </div>
+            <h2 className="text-lg font-medium">Welcome to Tempo AI Coach</h2>
+            <p className="mt-2 max-w-md text-sm text-muted">
+              Ask me anything about your triathlon training, from workout plans
+              to recovery tips.
+            </p>
 
-          <div className="mt-6 w-full max-w-xl">
-            <form onSubmit={handleSendMessageWithFallback} className="relative">
+            <form onSubmit={handleSubmit} className="relative mt-6 w-full">
               <input
                 type="text"
                 value={inputValue}
@@ -201,27 +196,30 @@ function ChatInterface() {
                 <Send size={18} />
               </button>
             </form>
-          </div>
 
-          <p className="mt-4 text-xs text-muted">Try one of these:</p>
-          
-          <div className="mt-2 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
-            {suggestedPrompts.map((prompt, idx) => (
-              <button
-                key={idx}
-                onClick={() => setInputValue(prompt)}
-                className="rounded-lg border border-border bg-[#202427] px-3 py-2 text-xs text-muted transition hover:border-accent/50 hover:bg-[#292E32] hover:text-white"
-              >
-                {prompt}
-              </button>
-            ))}
+            <p className="mt-4 text-xs text-muted">Try one of these:</p>
+
+            <div className="mt-2 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+              {suggestedPrompts.map((prompt, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => void sendMessage(prompt)}
+                  className="rounded-lg border border-border bg-[#202427] px-3 py-2 text-xs text-muted transition hover:border-accent/50 hover:bg-[#292E32] hover:text-white"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       )}
 
-      {/* Hidden form for when messages exist */}
       {messages.length > 0 && (
-        <form onSubmit={handleSendMessageWithFallback} className="border-t border-border bg-[#151719] px-6 py-4">
+        <form
+          onSubmit={handleSubmit}
+          className="border-t border-border bg-[#151719] px-6 py-4"
+        >
           <div className="flex items-center gap-3">
             <input
               type="text"

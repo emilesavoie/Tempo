@@ -39,8 +39,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Check if .env file exists (unless building from scratch)
-if [ $BUILD -eq 0 ] && [ ! -f "$ENV_FILE" ]; then
+# Check if .env file exists
+if [ ! -f "$ENV_FILE" ]; then
     echo "⚠️  Warning: $ENV_FILE not found. Creating with defaults..."
     cp .env.example "$ENV_FILE"
 fi
@@ -77,10 +77,13 @@ fi
 echo ""
 echo "🚀 Starting Tempo servers..."
 echo ""
-echo "Backend will be available at: http://localhost:3000"
-echo "Dashboard endpoint: http://localhost:3000/api/dashboard"
+echo "App will be available at: http://localhost:8080"
+echo "Backend API: http://localhost:3000"
 echo "Health check: http://localhost:3000/health"
 echo ""
+
+# Let docker compose pick up the chosen env file for interpolation
+export ENV_FILE
 
 # Determine the command to run
 if [ $FOREGROUND -eq 1 ]; then
@@ -98,7 +101,7 @@ fi
 # Print additional helpful info
 echo ""
 echo "To view logs:"
-echo "  docker logs tempo"
+echo "  docker compose logs -f tempo"
 echo ""
 echo "To stop Tempo:"
 echo "  Ctrl+C (foreground) or: docker compose down"

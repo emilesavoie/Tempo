@@ -64,6 +64,7 @@ fn default_long_run_day() -> Weekday {
 
 impl RhythmEntry {
     /// Used when the config has no `[[rhythm]]` entries at all.
+    #[cfg(test)]
     pub fn fallback(from: NaiveDate) -> Self {
         Self {
             from,
@@ -167,6 +168,7 @@ impl Config {
     }
 
     /// The weekly rhythm in force for the week starting `week_start`.
+    #[cfg(test)]
     pub fn rhythm_for(&self, week_start: NaiveDate) -> RhythmEntry {
         self.rhythm
             .iter()

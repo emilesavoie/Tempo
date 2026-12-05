@@ -33,6 +33,7 @@ import { IconAi } from "@tabler/icons-react"
 
 import "./index.css";
 import ChatInterface from "./chat/ChatInterface";
+import SettingsPanel from "./settings/SettingsPanel";
 
 // -----------------------------------------------------------------------------
 // API types
@@ -96,12 +97,6 @@ type DashboardData = {
   };
   readiness: Readiness;
 };
-
-// -----------------------------------------------------------------------------
-// Active tab state - managed by React (inside App component)
-// -----------------------------------------------------------------------------
-
-const [activeTab, setActiveTab] = useState<string>("overview");
 
 // -----------------------------------------------------------------------------
 // Helpers
@@ -202,7 +197,13 @@ function getReadinessStyle(verdict: string) {
 // Components
 // -----------------------------------------------------------------------------
 
-function Sidebar() {
+function Sidebar({
+  activeTab,
+  setActiveTab,
+}: {
+  activeTab: string;
+  setActiveTab: (id: string) => void;
+}) {
   const navigation = [
     { label: "Overview", icon: LayoutDashboard, id: "overview" },
     { label: "Activities", icon: Activity, id: "activities" },
@@ -244,7 +245,14 @@ function Sidebar() {
       </div>
 
       <div className="mt-auto space-y-2">
-        <button className="flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm text-muted hover:bg-[#202427] hover:text-white">
+        <button
+          onClick={() => setActiveTab("settings")}
+          className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm transition ${
+            activeTab === "settings"
+              ? "bg-[#292E32] font-medium text-accent"
+              : "text-muted hover:bg-[#202427] hover:text-white"
+          }`}
+        >
           <Settings size={18} />
           Settings
         </button>
@@ -574,6 +582,7 @@ function ReadinessCard({ readiness }: { readiness: Readiness }) {
 // -----------------------------------------------------------------------------
 
 function App() {
+  const [activeTab, setActiveTab] = useState<string>("overview");
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -663,7 +672,7 @@ function App() {
 
   return (
     <div className="min-h-screen bg-background text-[#F2F2EF]">
-      <Sidebar />
+      <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
 
       <main className="min-h-screen lg:pl-64">
         <header className="flex h-16 items-center justify-between border-b border-border px-6 lg:px-10">
@@ -671,10 +680,11 @@ function App() {
             Personal performance / 
             {activeTab === "overview" && <span className="text-white">Overview</span>}
             {activeTab === "chat" && <span className="text-white">AI Coach</span>}
+            {activeTab === "settings" && <span className="text-white">Settings</span>}
             {(activeTab === "activities" || activeTab === "analytics" || activeTab === "training") && <span className="text-white">{activeTab.charAt(0).toUpperCase() + activeTab.slice(1)}</span>}
           </span>
 
-          {activeTab !== "chat" && (
+          {activeTab !== "chat" && activeTab !== "settings" && (
             <div className="flex items-center gap-4">
               <button
                 onClick={() => setRefreshKey((key) => key + 1)}
@@ -696,6 +706,8 @@ function App() {
 
         {activeTab === "chat" ? (
           <ChatInterface />
+        ) : activeTab === "settings" ? (
+          <SettingsPanel />
         ) : (
           <div className="mx-auto max-w-[1500px] space-y-8 px-6 py-8 lg:px-10">
             <div className="flex flex-wrap items-end justify-between gap-4">

@@ -14,7 +14,7 @@ use tokio::sync::RwLock;
 use crate::{
     client::IntervalsClient,
     chat::ChatHandler,
-    readiness::{self, Readiness, Thresholds, Verdict},
+    readiness::{self, Readiness, Thresholds},
     summary::{self, Summary},
     config::Config,
 };
@@ -53,8 +53,8 @@ async fn health(State(_state): State<Arc<AppState>>) -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok".into() })
 }
 
-/// Handle chat requests. The response is currently returned in one piece; the
-/// route becomes real SSE once an LLM provider is wired in.
+/// Handle chat requests through the Gemini-backed coach. The reply is returned
+/// in one piece; the route name is kept for compatibility with the frontend.
 async fn handle_chat_stream(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatRequest>,

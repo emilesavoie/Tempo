@@ -1,5 +1,7 @@
 # Build artifacts
 target/
+backend/target/
+frontend/dist/
 *.deb
 *.so*
 *.a
@@ -49,7 +51,6 @@ __pycache__/
 
 # Node build cache
 .cache/
-.dist/
 
 # OS specific
 .DS_Store

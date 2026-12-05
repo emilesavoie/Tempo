@@ -2,174 +2,127 @@
 
 ## Quick Start
 
-### Build the Image
-
-```bash
-cd /home/user/Tempo
-docker build -t tempo:latest .
-```
-
-### Run the Container
-
-#### Using the provided bash script (recommended):
-
-```bash
-./tempo-start.sh
-```
-
-This will automatically:
-- Check for your `.env` file
-- Build or use the existing Docker image
-- Start the Tempo servers in background mode
-
-#### Options:
-
-```bash
-# Use a specific .env file
-./tempo-start.sh --env-file my.env
-
-# Rebuild the Docker image first
-./tempo-start.sh --build
-
-# Run in foreground (no background process)
-./tempo-start.sh --foreground
-
-# Combine options
-./tempo-start.sh --env-file my.env --build --foreground
-```
-
-#### Basic usage (with default ports):
-
-```bash
-docker run -p 3000:3000 -p 8080:8080 \
-    -v $(pwd):/app \
-    tempo
-```
-
-The backend API will be available at `http://localhost:3000`  
-The frontend will be served at `http://localhost:8080`
-
-#### With docker-compose (recommended):
-
-```bash
-cd /home/user/Tempo
-docker compose up -d
-# Or use the convenience script
-./tempo-start.sh
-```
-
-## Port Mapping
-
-| Container Port | Purpose | URL |
-|---------------|---------|-----|
-| 3000 | Backend API | http://localhost:3000 |
-| 8080 | Frontend UI | http://localhost:8080 |
-
-## Environment Variables
-
-Create a `.env` file to configure the application:
-
 ```bash
 cp .env.example .env
-nano .env  # Edit with your values
+# Edit .env and set at least INTERVALS_API_KEY (and GEMINI_API_KEY if you want the coach)
+docker compose up -d
 ```
 
-Required variables:
-- `INTERVALS_API_KEY`: Your intervals.icu API key (required)
+Then open http://localhost:8080.
 
-Optional variables:
-- `INTERVALS_ATHLETE_ID=0` - Athlete ID to use (leave as "0" for owner's account)
-- `DASHBOARD_DAYS=28` - Days of history to fetch
-- `BACKEND_HOST=0.0.0.0` - Backend bind address
+## What the container runs
 
-## Using the Bash Script
+One container runs both processes:
 
-The provided `tempo-start.sh` script handles all setup and deployment:
+- `tempo serve` on **3000** (Rust API)
+- nginx on **8080**, serving the built frontend from `/app/dist` and proxying
+  `/api` and `/health` to the backend on `127.0.0.1:3000`
+
+That proxy is why the frontend's relative `/api/...` requests work in
+production. Do not mount a host directory over `/app/dist`; it would hide the
+assets built into the image.
+
+## Ports
+
+| Port | Purpose | URL |
+|---|---|---|
+| 8080 | App (frontend + API proxy) | http://localhost:8080 |
+| 3000 | Backend API | http://localhost:3000 |
+
+Both host ports can be changed with `FRONTEND_PORT` / `BACKEND_PORT` when
+running compose.
+
+## Environment
+
+The compose service reads `./.env` through `env_file`. Required for dashboard
+data:
+
+- `INTERVALS_API_KEY`
+
+Optional:
+
+- `INTERVALS_ATHLETE_ID=0` - athlete to use; `0` means the key's owner
+- `DASHBOARD_DAYS=28` - days of history to fetch
+- `GEMINI_API_KEY` - enables the AI Coach
+- `GEMINI_MODEL=gemini-3.8-flash` - Gemini model to call
+
+Secrets are never baked into the image; `.env` is excluded by `.dockerignore`.
+
+## Settings Persistence
+
+The Settings panel saves through `PUT /api/config` to
+`/app/config/tricoach.toml`, which is the `tempo-config` named volume:
 
 ```bash
-# Start with defaults (creates .env from .env.example if needed)
-./tempo-start.sh
+# Inspect the saved config
+docker compose exec tempo cat /app/config/tricoach.toml
+```
 
-# Use a custom .env file
+It survives `docker compose down` / `up`. To reset settings, remove the volume:
+
+```bash
+docker compose down
+docker volume rm tempo_tempo-config
+```
+
+(The exact volume name is prefixed with the compose project name, usually the
+directory name.)
+
+## Using the Startup Script
+
+`tempo-start.sh` wraps compose:
+
+```bash
+./tempo-start.sh                 # use .env, build if the image is missing
+./tempo-start.sh --build         # rebuild first
+./tempo-start.sh --foreground    # docker compose up, logs in the terminal
 ./tempo-start.sh --env-file my.env
-
-# Rebuild the image before starting
-./tempo-start.sh --build
-
-# Run in foreground to debug directly
-./tempo-start.sh --foreground
-
-# Full control: build fresh and run in foreground
-docker build -t tempo:latest .
-./tempo-start.sh --build --foreground
 ```
 
 ## Health Check
 
-The container includes a health check that verifies the backend API is responding:
-
-```bash
-docker ps --filter "name=tempo" --format "{{.Names}}"
-# Check logs for health check status
-docker exec tempo curl -f http://localhost:3000/health
-```
-
-## Building from Source vs Pre-built
-
-The Dockerfile uses a multi-stage build that:
-1. Compiles the Rust backend binary in stage 1
-2. Builds frontend static assets in stage 2
-3. Assembles everything with minimal runtime dependencies in stage 3
-
-This ensures your container has all dependencies pre-installed and can be deployed anywhere.
+The image health check calls `curl -f http://localhost:3000/health` from inside
+the container. Compose reports the result in `docker compose ps`.
 
 ## Troubleshooting
 
-### Backend not starting
+### The app loads but shows "Unable to load dashboard"
 
-Ensure `INTERVALS_API_KEY` is set, or check the backend logs for errors:
+The frontend is fine; the backend is failing to fetch intervals.icu data. Check
+the logs and confirm `INTERVALS_API_KEY` is set:
 
 ```bash
-docker logs tempo
-# Or with the script
-./tempo-start.sh --foreground
+docker compose logs -f tempo
 ```
 
-### Frontend not loading
+### AI Coach says it isn't configured
 
-The frontend serves from `/app/dist`. If you need to rebuild after modifying frontend files:
+`GEMINI_API_KEY` is missing from the container environment. Add it to `.env`
+and restart:
 
 ```bash
-cd /home/user/Tempo/frontend && npm run build
-./tempo-start.sh --build
+docker compose up -d
 ```
 
-### View container logs
+### The frontend is blank or shows old assets
+
+The image serves its own `/app/dist`. If you had previously bind-mounted a host
+`dist/` directory, remove that mount and rebuild:
 
 ```bash
-docker logs tempo
-# Or with the script in foreground mode
-./tempo-start.sh --foreground
+docker compose build --no-cache
+docker compose up -d
 ```
 
-### Stop and restart
+### Rebuild after changing source
 
 ```bash
-# Stop the running container
+docker compose build
+docker compose up -d
+```
+
+### Stop
+
+```bash
 docker compose down
-
-# Start again
-./tempo-start.sh
-```
-
-### Reset environment variables
-
-To change `.env` without rebuilding:
-
-```bash
-# Edit .env file directly
-nano .env
-
-# Restart container (it will pick up new .env)
-./tempo-start.sh --build  # Optional: rebuild if Docker detects changes
 ```

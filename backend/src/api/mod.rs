@@ -20,6 +20,7 @@ use crate::{
     summary::{self, Summary},
     config::Config,
     models::{Activity, Event},
+    weekly,
 };
 
 #[derive(Serialize)]
@@ -133,13 +134,30 @@ async fn handle_chat_stream(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatRequest>,
 ) -> Json<ChatResponse> {
+    Json(
+        run_chat(
+            &state,
+            request.query.trim(),
+            request.conversation_id.as_deref(),
+            None,
+        )
+        .await,
+    )
+}
+
+/// Runs one coach exchange and stores it. Shared by the HTTP route and the
+/// scheduled weekly review, so both see the same training context and history.
+async fn run_chat(
+    state: &Arc<AppState>,
+    query: &str,
+    conversation_id: Option<&str>,
+    title: Option<&str>,
+) -> ChatResponse {
     let config = state.config.read().await.clone();
-    let query = request.query.trim().to_string();
+    let query = query.to_string();
 
     // The earlier messages of this conversation, so the coach can follow it.
-    let earlier_messages = request
-        .conversation_id
-        .as_deref()
+    let earlier_messages = conversation_id
         .and_then(|id| state.store.get(id))
         .map(|conversation| conversation.messages)
         .unwrap_or_default();
@@ -219,20 +237,21 @@ async fn handle_chat_stream(
     // The conversation is saved even when the answer is an error message, so
     // the athlete can reopen it and read what happened.
     let saved = save_exchange(
-        &state,
-        request.conversation_id.as_deref(),
+        state,
+        conversation_id,
+        title,
         &query,
         &reply,
         proposal.clone(),
     )
     .await;
 
-    Json(ChatResponse {
+    ChatResponse {
         reply,
         proposal,
         conversation_id: saved.as_ref().map(|(id, _)| id.clone()),
         title: saved.map(|(_, title)| title),
-    })
+    }
 }
 
 /// Appends the exchange to its conversation and returns the id and title.
@@ -240,6 +259,7 @@ async fn handle_chat_stream(
 async fn save_exchange(
     state: &AppState,
     conversation_id: Option<&str>,
+    title: Option<&str>,
     query: &str,
     reply: &str,
     proposal: Option<WorkoutProposal>,
@@ -259,14 +279,71 @@ async fn save_exchange(
         proposal,
     };
 
-    match state
-        .store
-        .append_exchange(conversation_id, query, user, assistant)
-    {
+    let saved = match title {
+        Some(title) => state
+            .store
+            .append_exchange_titled(conversation_id, Some(title), query, user, assistant),
+        None => state
+            .store
+            .append_exchange(conversation_id, query, user, assistant),
+    };
+
+    match saved {
         Ok(conversation) => Some((conversation.id, conversation.title)),
         Err(err) => {
             eprintln!("could not save the chat history: {err:#}");
             None
+        }
+    }
+}
+
+/// Whether the coach has an API key. Without one, a scheduled review would
+/// only store "not configured" once a week.
+fn coach_configured() -> bool {
+    std::env::var("GEMINI_API_KEY")
+        .ok()
+        .is_some_and(|key| !key.trim().is_empty())
+}
+
+/// True when the reply is a failure message rather than a review worth saving.
+fn coach_failed(reply: &str) -> bool {
+    reply.starts_with("Error: ") || reply.starts_with("The AI Coach request failed:")
+}
+
+/// Writes the Sunday review once the local clock reaches the review window.
+/// A failed attempt is not retried until the next restart, so a broken Gemini
+/// key cannot hammer the API every minute.
+async fn weekly_review_loop(state: Arc<AppState>) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+    let mut attempted: Option<NaiveDate> = None;
+    let mut missing_key_notice: Option<NaiveDate> = None;
+
+    loop {
+        ticker.tick().await;
+
+        let Some(sunday) = weekly::review_date(Local::now()) else {
+            continue;
+        };
+
+        let title = weekly::title(sunday);
+        if attempted == Some(sunday) || state.store.has_title(&title) {
+            continue;
+        }
+
+        if !coach_configured() {
+            if missing_key_notice != Some(sunday) {
+                eprintln!("weekly review for {sunday} skipped: GEMINI_API_KEY is not set");
+                missing_key_notice = Some(sunday);
+            }
+            continue;
+        }
+
+        attempted = Some(sunday);
+        let response = run_chat(&state, &weekly::prompt(sunday), None, Some(&title)).await;
+        if coach_failed(&response.reply) {
+            eprintln!("weekly review for {sunday} failed; it will be retried after a restart");
+        } else {
+            eprintln!("saved the weekly review for {sunday}");
         }
     }
 }
@@ -464,6 +541,9 @@ pub fn router(
         store: history::Store::new(data_dir),
         history_lock: Mutex::new(()),
     });
+
+    // The weekly review runs on the server's own clock, not on a request.
+    tokio::spawn(weekly_review_loop(state.clone()));
 
     // CORS layer - allow all origins for local development
     use tower_http::cors::{AllowOrigin, CorsLayer};

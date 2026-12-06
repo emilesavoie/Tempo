@@ -7,6 +7,7 @@ mod models;
 mod planner;
 mod readiness;
 mod summary;
+mod weekly;
 mod api;
 
 use std::io::Write as _;
@@ -232,7 +233,8 @@ async fn run_server(host: &str, port: u16, config_path: &std::path::Path) -> Res
         .with_context(|| format!("failed to bind to {address}"))?;
 
     println!("Tempo API listening on http://{address}");
-    println!("Dashboard endpoint: http://{address}/api/dashboard");
+    println!("Calendar endpoint: http://{address}/api/calendar");
+    println!("Weekly review: Sunday 22:00 local time (stored as a saved conversation)");
     println!("Health check: http://{address}/health");
 
     axum::serve(listener, app)

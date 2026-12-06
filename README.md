@@ -29,6 +29,15 @@ reopen one at any point. The coach also keeps a small `memory.md` of durable
 facts (race goals, thresholds, injuries, schedule limits) so it still knows
 them in a new conversation without replaying old transcripts.
 
+Every Sunday at 22:00 local time the backend asks the coach for a weekly review
+and saves it as a conversation titled `Weekly review · <date>`. It compares the
+week's completed sessions with what was planned and lists priorities for the
+coming week. The job needs `GEMINI_API_KEY`; without one it writes nothing.
+Both the review hour and the "today" used elsewhere follow the server's local
+clock, so in Docker set `TZ` (for example `TZ=America/Toronto`) in `.env`.
+If the server is down at 22:00, a missed review is still written within 24
+hours of the scheduled time after it starts.
+
 ## Architecture
 
 ```
@@ -41,6 +50,7 @@ Tempo/
 │   │   ├── history.rs          # saved conversations + coach memory
 │   │   ├── planner.rs          # season skeleton (phase + hours)
 │   │   ├── readiness.rs        # GO / EASY / REST rules
+│   │   ├── weekly.rs           # Sunday-evening review schedule
 │   │   └── ...
 │   └── Cargo.toml
 ├── frontend/                   # React 19 + TypeScript + Vite
@@ -143,7 +153,8 @@ Open http://localhost:5173.
   Coach for analysis or execution details
 - **Settings** - save race, weekly hours, rhythm and ramp cap; validated by the
   backend and written to `tricoach.toml` through `PUT /api/config`
-- **AI Coach** - ask a question; needs `GEMINI_API_KEY` in the backend
+- **AI Coach** - ask a question, or read the automatic Sunday 22:00 weekly
+  review; needs `GEMINI_API_KEY` in the backend
   environment. Ask it to schedule a session and it designs one, then shows a
   card: nothing reaches your calendar until you press "Add to intervals.icu",
   which writes a planned workout through `POST /api/workouts`

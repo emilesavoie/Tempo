@@ -138,6 +138,20 @@ impl Store {
         user: Message,
         assistant: Message,
     ) -> Result<Conversation> {
+        self.append_exchange_titled(id, None, first_question, user, assistant)
+    }
+
+    /// Like [`Self::append_exchange`], but a new conversation can be given an
+    /// explicit title. The scheduled weekly review uses its date, so a week is
+    /// never written twice.
+    pub fn append_exchange_titled(
+        &self,
+        id: Option<&str>,
+        title: Option<&str>,
+        first_question: &str,
+        user: Message,
+        assistant: Message,
+    ) -> Result<Conversation> {
         let mut all = self.load_all()?;
         let now = Utc::now();
 
@@ -151,7 +165,10 @@ impl Store {
             None => {
                 all.push(Conversation {
                     id: new_id(),
-                    title: title_from(first_question),
+                    title: match title {
+                        Some(title) => title.to_string(),
+                        None => title_from(first_question),
+                    },
                     created_at: now,
                     updated_at: now,
                     messages: Vec::new(),
@@ -180,6 +197,14 @@ impl Store {
         self.save_all(&all)?;
 
         Ok(saved)
+    }
+
+    /// True when a conversation with exactly this title exists. The scheduled
+    /// weekly review encodes its date in the title and checks this first.
+    pub fn has_title(&self, title: &str) -> bool {
+        self.list()
+            .iter()
+            .any(|conversation| conversation.title == title)
     }
 
     pub fn delete(&self, id: &str) -> Result<bool> {
@@ -370,6 +395,24 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, conversation.id);
         assert_eq!(listed[0].message_count, 2);
+    }
+
+    #[test]
+    fn an_explicit_title_is_kept_and_can_be_looked_up() {
+        let store = store("titled");
+        let conversation = store
+            .append_exchange_titled(
+                None,
+                Some("Weekly review · 2026-12-06"),
+                "Write my weekly review...",
+                message(Role::User, "Write my weekly review..."),
+                message(Role::Assistant, "Solid week."),
+            )
+            .unwrap();
+
+        assert_eq!(conversation.title, "Weekly review · 2026-12-06");
+        assert!(store.has_title("Weekly review · 2026-12-06"));
+        assert!(!store.has_title("Weekly review · 2026-12-13"));
     }
 
     #[test]

@@ -209,8 +209,10 @@ function ChatInterface({
     }
   }, []);
 
-  // Load the saved conversations once, when the chat first mounts.
+  // Load the saved conversations on mount, and again when the chat becomes
+  // visible: the Sunday review may have been written while it was hidden.
   useEffect(() => {
+    if (!active) return;
     let cancelled = false;
 
     fetch("/api/chat/conversations")
@@ -225,7 +227,7 @@ function ChatInterface({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [active]);
 
   const appendMessage = (
     role: ChatMessage["role"],

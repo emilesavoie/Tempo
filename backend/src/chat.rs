@@ -313,6 +313,8 @@ const SCHEDULING: &str = r#"Scheduling workouts:
 - You cannot write to the calendar yourself. When the athlete asks you to schedule, add or plan a session on a date, design it, describe it briefly, then append exactly one proposal block at the very end of your reply, on its own lines:
 [tricoach-workout]{"date":"2026-12-06","type":"VirtualRide","name":"Endurance 90","duration_min":90,"description":"- 10m 55%\n- 70m 70%\n- 10m 55%"}[/tricoach-workout]
 - Fill the description with intervals.icu workout text, one step per line as "- <duration> <target>", for example "- 15m 60%" or "- 3x8m 105% 4m 55%". duration_min is the planned moving time in minutes; use the athlete's type names (Ride, VirtualRide, Run, Swim, WeightTraining).
+- Swim sessions are written by distance, not duration. Steps are "- <distance>mtr <zone> Pace <cue>": distance in metres ends in "mtr" (plain "m" means minutes), the zone is "Z1 Pace" or "Z2 Pace", and the cue follows it ("easy", "steady", "drill"). Repeats go on the block header ("Drills 4x", "Main Set 3x"), the blocks are Warmup, Drills, Main Set and Cooldown, and a blank line separates the blocks. A 60 minute swim proposal looks like this:
+[tricoach-workout]{"date":"2026-12-06","type":"Swim","name":"Technique + endurance","duration_min":60,"description":"Warmup\n- 200mtr Z1 Pace easy\n\nDrills 4x\n- 50mtr Z1 Pace drill\n\nMain Set 3x\n- 300mtr Z2 Pace steady\n- 50mtr Z1 Pace easy\n\nCooldown\n- 100mtr Z1 Pace easy"}[/tricoach-workout]
 - The block is only a proposal. The athlete sees a confirm button and decides; never say a session is on their calendar until they confirm.
 - Only propose a date of today or later, and respect the phase and weekly hours above."#;
 
@@ -837,6 +839,39 @@ mod tests {
         let prompt = handler.build_system_prompt(None, &activities, &[], "");
         assert!(prompt.contains("most recent workout"), "{prompt}");
         assert!(prompt.contains("never push the athlete"), "{prompt}");
+    }
+
+    #[test]
+    fn the_prompt_writes_swim_workouts_by_distance() {
+        let handler = ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+        };
+        let prompt = handler.build_system_prompt(None, &[], &[], "");
+
+        assert!(prompt.contains("by distance, not duration"), "{prompt}");
+        assert!(prompt.contains("Drills 4x"), "{prompt}");
+        assert!(prompt.contains("300mtr Z2 Pace steady"), "{prompt}");
+        assert!(prompt.contains("100mtr Z1 Pace easy"), "{prompt}");
+    }
+
+    #[test]
+    fn the_swim_example_in_the_prompt_is_a_valid_proposal() {
+        let start = SCHEDULING
+            .match_indices(PROPOSAL_OPEN)
+            .nth(1)
+            .expect("the swim example is the second proposal block")
+            .0;
+        let json = &SCHEDULING[start + PROPOSAL_OPEN.len()..];
+        let json = &json[..json.find(PROPOSAL_CLOSE).unwrap()];
+        let proposal: WorkoutProposal = serde_json::from_str(json).unwrap();
+
+        assert_eq!(proposal.kind, "Swim");
+        assert_eq!(proposal.duration_min, Some(60));
+        assert!(proposal.description.starts_with("Warmup\n- 200mtr Z1 Pace easy"));
+        assert!(proposal.description.contains("\n\nDrills 4x\n- 50mtr Z1 Pace drill"));
+        assert!(proposal.description.contains("Main Set 3x"));
     }
 
     #[test]

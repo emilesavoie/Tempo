@@ -315,6 +315,8 @@ const SCHEDULING: &str = r#"Scheduling workouts:
 - Fill the description with intervals.icu workout text, one step per line as "- <duration> <target>", for example "- 15m 60%" or "- 3x8m 105% 4m 55%". duration_min is the planned moving time in minutes; use the athlete's type names (Ride, VirtualRide, Run, Swim, WeightTraining).
 - Swim sessions are written by distance, not duration. Steps are "- <distance>mtr <zone> Pace <cue>": distance in metres ends in "mtr" (plain "m" means minutes), the zone is "Z1 Pace" or "Z2 Pace", and the cue follows it ("easy", "steady", "drill"). Repeats go on the block header ("Drills 4x", "Main Set 3x"), the blocks are Warmup, Drills, Main Set and Cooldown, and a blank line separates the blocks. A 60 minute swim proposal looks like this:
 [tricoach-workout]{"date":"2026-12-06","type":"Swim","name":"Technique + endurance","duration_min":60,"description":"Warmup\n- 200mtr Z1 Pace easy\n\nDrills 4x\n- 50mtr Z1 Pace drill\n\nMain Set 3x\n- 300mtr Z2 Pace steady\n- 50mtr Z1 Pace easy\n\nCooldown\n- 100mtr Z1 Pace easy"}[/tricoach-workout]
+- Run sessions are written by duration with heart-rate targets. Steps are "- <minutes>m <zone> HR <cue>": minutes end in "m", the zone is "Z1 HR" or "Z2 HR", and the cue describes the effort ("easy", "relaxed aerobic", "steady"). The blocks are Warmup, Main Set and Cooldown, with a blank line between them. A 45 minute run proposal looks like this:
+[tricoach-workout]{"date":"2026-12-06","type":"Run","name":"Aerobic base","duration_min":45,"description":"Warmup\n- 5m Z1 HR easy\n\nMain Set\n- 35m Z2 HR relaxed aerobic\n\nCooldown\n- 5m Z1 HR easy"}[/tricoach-workout]
 - The block is only a proposal. The athlete sees a confirm button and decides; never say a session is on their calendar until they confirm.
 - Only propose a date of today or later, and respect the phase and weekly hours above."#;
 
@@ -874,6 +876,41 @@ mod tests {
         assert!(proposal.description.starts_with("Warmup\n- 200mtr Z1 Pace easy"));
         assert!(proposal.description.contains("\n\nDrills 4x\n- 50mtr Z1 Pace drill"));
         assert!(proposal.description.contains("Main Set 3x"));
+    }
+
+    #[test]
+    fn the_prompt_writes_run_workouts_by_duration_and_heart_rate() {
+        let handler = ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+        };
+        let prompt = handler.build_system_prompt(None, &[], &[], "");
+
+        assert!(
+            prompt.contains("Run sessions are written by duration with heart-rate targets"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("35m Z2 HR relaxed aerobic"), "{prompt}");
+        assert!(prompt.contains("5m Z1 HR easy"), "{prompt}");
+    }
+
+    #[test]
+    fn the_run_example_in_the_prompt_is_a_valid_proposal() {
+        let start = SCHEDULING
+            .match_indices(PROPOSAL_OPEN)
+            .nth(2)
+            .expect("the run example is the third proposal block")
+            .0;
+        let json = &SCHEDULING[start + PROPOSAL_OPEN.len()..];
+        let json = &json[..json.find(PROPOSAL_CLOSE).unwrap()];
+        let proposal: WorkoutProposal = serde_json::from_str(json).unwrap();
+
+        assert_eq!(proposal.kind, "Run");
+        assert_eq!(proposal.duration_min, Some(45));
+        assert!(proposal.description.starts_with("Warmup\n- 5m Z1 HR easy"));
+        assert!(proposal.description.contains("\n\nMain Set\n- 35m Z2 HR relaxed aerobic"));
+        assert!(proposal.description.ends_with("Cooldown\n- 5m Z1 HR easy"));
     }
 
     #[test]

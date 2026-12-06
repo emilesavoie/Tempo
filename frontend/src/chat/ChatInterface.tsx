@@ -302,10 +302,20 @@ function ChatInterface({
   };
 
   // Send the question to the backend, which keeps the conversation on disk and
-  // talks to Gemini when configured.
-  const sendMessage = async (raw: string) => {
+  // talks to Gemini when configured. `fresh` starts a new conversation instead
+  // of continuing the open one; the calendar shortcuts use it so each analysis
+  // gets its own chat.
+  const sendMessage = async (raw: string, { fresh = false } = {}) => {
     const text = raw.trim();
     if (!text || isTyping) return;
+
+    // The old id has to be dropped before the request is built; the state
+    // update would come too late to affect this send.
+    const conversation = fresh ? null : conversationId;
+    if (fresh) {
+      setConversationId(null);
+      setMessages([]);
+    }
 
     appendMessage("user", text);
     setInputValue("");
@@ -315,7 +325,7 @@ function ChatInterface({
       const response = await fetch("/api/chat/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: text, conversation_id: conversationId }),
+        body: JSON.stringify({ query: text, conversation_id: conversation }),
       });
 
       if (!response.ok) {
@@ -347,7 +357,7 @@ function ChatInterface({
 
     handledPrompt.current = prompt.id;
     onPromptHandled?.();
-    void sendMessage(prompt.text);
+    void sendMessage(prompt.text, { fresh: true });
   });
 
   // Nothing reaches intervals.icu until the athlete clicks the card's button.

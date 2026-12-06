@@ -9,7 +9,8 @@
 // upcoming readiness rules. Remove this once they are.
 #![allow(dead_code)]
 
-use serde::Deserialize;
+
+use serde::{Deserialize, Serialize};
 
 /// One day of wellness data. `id` is the date as `YYYY-MM-DD`.
 #[derive(Debug, Clone, Deserialize)]
@@ -30,7 +31,7 @@ pub struct Wellness {
 }
 
 /// A completed activity.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Activity {
     /// Local start time, e.g. `2026-11-14T07:30:00`.
     pub start_date_local: Option<String>,
@@ -65,6 +66,37 @@ pub struct Activity {
     pub note: Option<String>,
 }
 
+/// One entry of the intervals.icu calendar. Only `WORKOUT` categories are
+/// returned by `/api/calendar`; the rest (notes, races, holidays) stay on
+/// intervals.icu's own calendar view.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Event {
+    pub id: Option<i64>,
+    /// `WORKOUT`, `NOTE`, `RACE_A`, ...
+    pub category: Option<String>,
+    /// Local start time, e.g. `2026-12-06T06:00:00`.
+    pub start_date_local: Option<String>,
+    /// intervals.icu sport type: "Ride", "Run", "Swim", ...
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    /// intervals.icu workout text, e.g. `- 10m 65%`.
+    pub description: Option<String>,
+    /// Planned moving time in seconds.
+    pub moving_time: Option<f64>,
+    pub external_id: Option<String>,
+}
+
+impl Event {
+    /// True for sessions planned on the calendar, as opposed to notes, races
+    /// or the other categories intervals.icu stores in the same feed.
+    pub fn is_workout(&self) -> bool {
+        self.category
+            .as_deref()
+            .is_some_and(|category| category.eq_ignore_ascii_case("WORKOUT"))
+    }
+}
+
 impl Activity {
     /// True when Strava hides this activity from API consumers. Since November
     /// 2024 intervals.icu may only return `id` and `start_date_local` for a
@@ -76,5 +108,42 @@ impl Activity {
                 .source
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("strava"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn calendar_events_parse_the_fields_the_ui_needs() {
+        let event: Event = serde_json::from_value(json!({
+            "id": 33375903,
+            "category": "WORKOUT",
+            "start_date_local": "2026-12-07T06:00:00",
+            "type": "Ride",
+            "name": "Endurance 90",
+            "description": "- 10m 55%\n- 70m 70%",
+            "moving_time": 5400,
+            "external_id": "tricoach-workout-2026-12-07-endurance-90"
+        }))
+        .unwrap();
+
+        assert_eq!(event.kind.as_deref(), Some("Ride"));
+        assert_eq!(event.moving_time, Some(5400.0));
+        assert!(event.is_workout());
+    }
+
+    #[test]
+    fn only_the_workout_category_counts_as_a_planned_session() {
+        let note: Event = serde_json::from_value(json!({
+            "category": "NOTE",
+            "name": "Travel day"
+        }))
+        .unwrap();
+
+        assert!(!note.is_workout());
+        assert!(!Event::default().is_workout());
     }
 }

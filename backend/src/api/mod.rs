@@ -19,6 +19,7 @@ use crate::{
     readiness::{self, Readiness, Thresholds},
     summary::{self, Summary},
     config::Config,
+    models::{Activity, Event},
 };
 
 #[derive(Serialize)]
@@ -41,6 +42,21 @@ struct AppState {
 #[derive(Deserialize)]
 struct DashboardQuery {
     days: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct CalendarQuery {
+    /// How many days of completed activities to return, including today.
+    days: Option<i64>,
+    /// How many days of planned workouts to look ahead.
+    ahead: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct CalendarResponse {
+    as_of: NaiveDate,
+    activities: Vec<Activity>,
+    planned: Vec<Event>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +100,10 @@ struct MemoryRequest {
 
 /// The memory file is for notes, not a transcript; keep it small by hand too.
 const MAX_MEMORY_CHARS: usize = 20_000;
+
+/// Bounds on `/api/calendar`, so a bad query cannot ask intervals.icu for years
+/// of history.
+const MAX_CALENDAR_DAYS: i64 = 90;
 
 /// Body of `POST /api/workouts`: the proposal the athlete confirmed.
 #[derive(Deserialize)]
@@ -351,6 +371,47 @@ async fn create_workout(
     }))
 }
 
+/// The calendar tab's data: completed activities for the recent past and the
+/// planned workouts coming up. Both come straight from intervals.icu, which is
+/// the athlete's single source of truth.
+async fn calendar(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<CalendarQuery>,
+) -> Result<Json<CalendarResponse>, (StatusCode, String)> {
+    let days = params.days.unwrap_or(7);
+    let ahead = params.ahead.unwrap_or(7);
+
+    if !(1..=MAX_CALENDAR_DAYS).contains(&days) || !(0..=MAX_CALENDAR_DAYS).contains(&ahead) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "days must be between 1 and {MAX_CALENDAR_DAYS}, ahead between 0 and {MAX_CALENDAR_DAYS}"
+            ),
+        ));
+    }
+
+    let as_of = Local::now().date_naive();
+    let oldest = as_of - Duration::days(days - 1);
+    let newest = as_of + Duration::days(ahead);
+
+    let (activities, events) = tokio::try_join!(
+        state.client.activities(oldest, as_of),
+        state.client.events(as_of, newest),
+    )
+    .map_err(|err| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to fetch the calendar from Intervals.icu: {err}"),
+        )
+    })?;
+
+    Ok(Json(CalendarResponse {
+        as_of,
+        activities,
+        planned: events.into_iter().filter(Event::is_workout).collect(),
+    }))
+}
+
 /// Returns the current training config, or `null` if none has been set up.
 async fn get_config(State(state): State<Arc<AppState>>) -> Json<Option<Config>> {
     Json(state.config.read().await.clone())
@@ -415,6 +476,7 @@ pub fn router(
     Router::new()
         .route("/health", get(health))
         .route("/api/dashboard", get(dashboard))
+        .route("/api/calendar", get(calendar))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/chat/stream", post(handle_chat_stream))
         .route("/api/chat/conversations", get(list_conversations))

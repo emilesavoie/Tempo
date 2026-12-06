@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::calendar::NewEvent;
-use crate::models::{Activity, Wellness};
+use crate::models::{Activity, Event, Wellness};
 
 pub struct IntervalsClient {
     http: reqwest::Client,
@@ -52,6 +52,11 @@ impl IntervalsClient {
 
     pub async fn activities(&self, oldest: NaiveDate, newest: NaiveDate) -> Result<Vec<Activity>> {
         self.get_range("activities", oldest, newest).await
+    }
+
+    /// Calendar entries in a range, including planned workouts.
+    pub async fn events(&self, oldest: NaiveDate, newest: NaiveDate) -> Result<Vec<Event>> {
+        self.get_range("events", oldest, newest).await
     }
 
     /// Creates events, or updates them if one with the same `external_id`

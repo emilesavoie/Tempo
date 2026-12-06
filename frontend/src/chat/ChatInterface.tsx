@@ -168,7 +168,16 @@ function ProposalCard({
 // Chat Interface Component
 // -----------------------------------------------------------------------------
 
-function ChatInterface({ active = true }: { active?: boolean }) {
+function ChatInterface({
+  active = true,
+  prompt = null,
+  onPromptHandled,
+}: {
+  active?: boolean;
+  /** A question prepared elsewhere, e.g. by the calendar's shortcut buttons. */
+  prompt?: { id: number; text: string } | null;
+  onPromptHandled?: () => void;
+}) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputValue, setInputValue] = useState("");
   const [isTyping, setIsTyping] = useState(false);
@@ -181,6 +190,8 @@ function ChatInterface({ active = true }: { active?: boolean }) {
   const [memorySaving, setMemorySaving] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  // Prompt ids already sent, so re-renders never send one twice.
+  const handledPrompt = useRef<number | null>(null);
 
   // Auto-scroll to the newest message, including when the tab is reopened.
   useEffect(() => {
@@ -326,6 +337,16 @@ function ChatInterface({ active = true }: { active?: boolean }) {
       setIsTyping(false);
     }
   };
+
+  // A question handed over by the calendar's "Analyze" or "How to execute"
+  // buttons. It waits for the current reply to finish before sending.
+  useEffect(() => {
+    if (!prompt || handledPrompt.current === prompt.id || isTyping) return;
+
+    handledPrompt.current = prompt.id;
+    onPromptHandled?.();
+    void sendMessage(prompt.text);
+  });
 
   // Nothing reaches intervals.icu until the athlete clicks the card's button.
   const confirmWorkout = async (

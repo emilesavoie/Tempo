@@ -6,12 +6,13 @@ coach powered by Gemini.
 
 ## Features
 
-### Dashboard
-- Weekly training time, sessions, distance and load
-- Volume chart and sport distribution
-- Fitness indicators (CTL / ATL / TSB)
-- Recovery data (resting HR, sleep)
-- Readiness verdict: GO / EASY / REST
+### Calendar
+- The last 7 days of completed activities with duration, distance, load,
+  power and heart rate
+- The next 7 days of planned workouts from the intervals.icu calendar
+- Daily totals for time, distance and upcoming sessions
+- One-click shortcuts that hand a prepared question to the AI Coach: analyze a
+  completed session, or ask how to execute a planned workout
 
 ### Settings
 Edit race, weekly available hours, weekly rhythm (gym days, swim sessions,
@@ -34,7 +35,7 @@ them in a new conversation without replaying old transcripts.
 Tempo/
 ├── backend/                    # Rust + Axum API
 │   ├── src/
-│   │   ├── api/mod.rs          # HTTP routes (dashboard, config, chat)
+│   │   ├── api/mod.rs          # HTTP routes (calendar, config, chat)
 │   │   ├── chat.rs             # Gemini-backed coach
 │   │   ├── config.rs           # tricoach.toml load / save / validate
 │   │   ├── history.rs          # saved conversations + coach memory
@@ -44,7 +45,7 @@ Tempo/
 │   └── Cargo.toml
 ├── frontend/                   # React 19 + TypeScript + Vite
 │   └── src/
-│       ├── App.tsx             # dashboard shell and navigation
+│       ├── App.tsx             # calendar shell and navigation
 │       ├── chat/ChatInterface.tsx
 │       └── settings/SettingsPanel.tsx
 ├── nginx.conf                  # container frontend + /api proxy
@@ -137,7 +138,9 @@ Open http://localhost:5173.
 
 ### 5. Use it
 
-- **Dashboard** - weekly volume, fitness and readiness from intervals.icu
+- **Calendar** - the last 7 days of activities and the planned workouts
+  ahead, straight from intervals.icu; each session has a shortcut into the AI
+  Coach for analysis or execution details
 - **Settings** - save race, weekly hours, rhythm and ramp cap; validated by the
   backend and written to `tricoach.toml` through `PUT /api/config`
 - **AI Coach** - ask a question; needs `GEMINI_API_KEY` in the backend
@@ -152,7 +155,7 @@ Ctrl+C stops each process.
 | Symptom | Cause |
 |---|---|
 | `Address already in use` | Port 3000 (backend), 5173 (Vite) or 8080 (Docker) is taken. Stop the other process or pass `--port`. |
-| Dashboard shows a 401 or "Failed to fetch" | `INTERVALS_API_KEY` is missing, wrong, or not exported into the backend's environment. |
+| Calendar shows a 401 or "Failed to fetch" | `INTERVALS_API_KEY` is missing, wrong, or not exported into the backend's environment. |
 | AI Coach says it is not configured | `GEMINI_API_KEY` is empty in the backend's environment; add it to `.env` and restart the backend. |
 | AI Coach fails with `operation timed out` | The Gemini call took longer than the backend's 180s limit. Gemini 3 models think before answering; the backend asks for the `low` thinking level. Check the backend log for the `AI Coach answered in ...s` line. |
 
@@ -236,7 +239,8 @@ cargo run --manifest-path backend/Cargo.toml -- write-test
 | Endpoint | Method | Description |
 |---|---|---|
 | `/health` | GET | Health check |
-| `/api/dashboard?days=28` | GET | Training data from intervals.icu |
+| `/api/dashboard?days=28` | GET | Weekly training data from intervals.icu |
+| `/api/calendar?days=7&ahead=7` | GET | Recent activities and planned workouts |
 | `/api/config` | GET | Current config, or `null` if none exists |
 | `/api/config` | PUT | Validate, persist and apply a config |
 | `/api/chat/stream` | POST | AI Coach reply (plain text body); optional `conversation_id` |

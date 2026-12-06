@@ -10,10 +10,13 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::calendar::NewEvent;
-use crate::models::{Activity, Event, Wellness};
+use crate::models::{Activity, Event, Stream, Wellness};
 
+#[derive(Clone)]
 pub struct IntervalsClient {
     http: reqwest::Client,
+    /// `https://intervals.icu/api/v1`
+    root: String,
     /// `https://intervals.icu/api/v1/athlete/{id}`
     base: String,
     api_key: String,
@@ -41,6 +44,7 @@ impl IntervalsClient {
             .context("building HTTP client")?;
         Ok(Self {
             http,
+            root: "https://intervals.icu/api/v1".to_string(),
             base: format!("https://intervals.icu/api/v1/athlete/{athlete_id}"),
             api_key,
         })
@@ -57,6 +61,26 @@ impl IntervalsClient {
     /// Calendar entries in a range, including planned workouts.
     pub async fn events(&self, oldest: NaiveDate, newest: NaiveDate) -> Result<Vec<Event>> {
         self.get_range("events", oldest, newest).await
+    }
+
+    /// The per-second channels of one activity. Only the ones the intensity
+    /// profile reads are requested, to keep the response small.
+    pub async fn streams(&self, activity_id: &str) -> Result<Vec<Stream>> {
+        let url = format!("{}/activity/{activity_id}/streams.json", self.root);
+        let resp = self
+            .http
+            .get(&url)
+            .basic_auth("API_KEY", Some(&self.api_key))
+            .query(&[("types", "time,watts,heartrate,velocity_smooth")])
+            .send()
+            .await
+            .with_context(|| format!("request to {url} failed"))?;
+
+        ok_or_bail(resp, "activity streams")
+            .await?
+            .json::<Vec<Stream>>()
+            .await
+            .context("unexpected JSON shape from activity streams")
     }
 
     /// Creates events, or updates them if one with the same `external_id`

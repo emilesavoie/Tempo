@@ -10,6 +10,9 @@ coach powered by Gemini.
 - The last 7 days of completed activities with duration, distance, load,
   power and heart rate
 - The next 7 days of planned workouts from the intervals.icu calendar
+- Every session drawn as an intensity profile: coloured blocks over time,
+  from Z1 (blue) through Z5 (red). Completed sessions use their power, heart
+  rate or pace streams; planned workouts use intervals.icu's structured steps
 - Daily totals for time, distance and upcoming sessions
 - One-click shortcuts that hand a prepared question to the AI Coach: analyze a
   completed session, or ask how to execute a planned workout
@@ -149,8 +152,9 @@ Open http://localhost:5173.
 ### 5. Use it
 
 - **Calendar** - the last 7 days of activities and the planned workouts
-  ahead, straight from intervals.icu; each session has a shortcut into the AI
-  Coach for analysis or execution details
+  ahead, straight from intervals.icu, each drawn as a colour-coded intensity
+  profile; every session also has a shortcut into the AI Coach for analysis or
+  execution details
 - **Settings** - save race, weekly hours, rhythm and ramp cap; validated by the
   backend and written to `tricoach.toml` through `PUT /api/config`
 - **AI Coach** - ask a question, or read the automatic Sunday 22:00 weekly
@@ -251,7 +255,7 @@ cargo run --manifest-path backend/Cargo.toml -- write-test
 |---|---|---|
 | `/health` | GET | Health check |
 | `/api/dashboard?days=28` | GET | Weekly training data from intervals.icu |
-| `/api/calendar?days=7&ahead=7` | GET | Recent activities and planned workouts |
+| `/api/calendar?days=7&ahead=7` | GET | Recent activities and planned workouts, each with an intensity profile |
 | `/api/config` | GET | Current config, or `null` if none exists |
 | `/api/config` | PUT | Validate, persist and apply a config |
 | `/api/chat/stream` | POST | AI Coach reply (plain text body); optional `conversation_id` |

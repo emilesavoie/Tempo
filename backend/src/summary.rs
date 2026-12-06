@@ -327,6 +327,7 @@ mod tests {
             intensity_pct: None,
             source: None,
             note: None,
+            ..Default::default()
         }
     }
 

@@ -28,6 +28,16 @@ import SettingsPanel from "./settings/SettingsPanel";
 // API types
 // -----------------------------------------------------------------------------
 
+/** One coloured block of a session: `seconds` at a zone from 1 to 5. */
+type IntensitySlice = {
+  seconds: number;
+  zone: number;
+};
+
+type IntensityProfile = {
+  segments: IntensitySlice[];
+};
+
 /** A completed session, as intervals.icu returns it. Every field can be
  * missing: Strava hides most of them, and manual entries have no metrics. */
 type CalendarActivity = {
@@ -42,6 +52,8 @@ type CalendarActivity = {
   icu_intensity: number | null;
   source: string | null;
   _note: string | null;
+  /** Built from the activity's streams; absent when there is nothing to draw. */
+  profile?: IntensityProfile | null;
 };
 
 /** A workout planned on the intervals.icu calendar. */
@@ -52,6 +64,8 @@ type PlannedWorkout = {
   name: string | null;
   description: string | null;
   moving_time: number | null;
+  /** Built from the structured steps of the workout. */
+  profile?: IntensityProfile | null;
 };
 
 type CalendarData = {
@@ -77,6 +91,23 @@ const sportConfig = {
   swim: { label: "Swimming", icon: Waves },
   other: { label: "Workout", icon: Dumbbell },
 } as const;
+
+/** One colour per training zone, easy (blue) to hardest (red). */
+const ZONE_COLORS: Record<number, string> = {
+  1: "#38BDF8",
+  2: "#22C55E",
+  3: "#FACC15",
+  4: "#FB923C",
+  5: "#EF4444",
+};
+
+const ZONE_LEGEND = [
+  { zone: 1, label: "Z1 Easy" },
+  { zone: 2, label: "Z2 Endurance" },
+  { zone: 3, label: "Z3 Tempo" },
+  { zone: 4, label: "Z4 Threshold" },
+  { zone: 5, label: "Z5 VO2" },
+];
 
 function sportOf(kind: string | null) {
   const key = (kind ?? "").toLowerCase();
@@ -289,6 +320,63 @@ function Sidebar({
   );
 }
 
+/** The intensity of a session over time, as a strip of coloured blocks. */
+function IntensityBar({
+  profile,
+  className = "",
+}: {
+  profile?: IntensityProfile | null;
+  className?: string;
+}) {
+  const segments = profile?.segments ?? [];
+  const total = segments.reduce((sum, segment) => sum + segment.seconds, 0);
+
+  if (!(total > 0)) return null;
+
+  return (
+    <div
+      className={`flex h-2.5 w-full max-w-md overflow-hidden rounded-full bg-[#26262A] ${className}`}
+      role="img"
+      aria-label="Training intensity over time"
+    >
+      {segments.map((segment, index) => {
+        const zone = Math.min(Math.max(Math.round(segment.zone), 1), 5);
+
+        return (
+          <div
+            key={index}
+            className="shrink-0"
+            style={{
+              width: `${(segment.seconds / total) * 100}%`,
+              backgroundColor: ZONE_COLORS[zone],
+            }}
+            title={`Z${zone} · ${formatDuration(segment.seconds)}`}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function ZoneLegend() {
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[10px] text-muted">
+      <span className="font-semibold uppercase tracking-[0.14em]">
+        Intensity
+      </span>
+      {ZONE_LEGEND.map(({ zone, label }) => (
+        <span key={zone} className="flex items-center gap-1.5">
+          <span
+            className="h-2 w-2 rounded-full"
+            style={{ backgroundColor: ZONE_COLORS[zone] }}
+          />
+          {label}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 function CoachButton({
   onClick,
   icon: Icon,
@@ -339,6 +427,7 @@ function ActivityRow({
               Strava hides this session's details from the API.
             </p>
           )}
+          <IntensityBar profile={activity.profile} className="mt-2" />
         </div>
       </div>
 
@@ -380,10 +469,14 @@ function PlannedRow({
           <p className="mt-0.5 text-xs text-muted">
             {[duration, sport.label].filter(Boolean).join(" · ")}
           </p>
-          {workout.description && (
-            <p className="mt-1 line-clamp-2 whitespace-pre-wrap text-[11px] leading-relaxed text-muted">
-              {workout.description}
-            </p>
+          {workout.profile ? (
+            <IntensityBar profile={workout.profile} className="mt-2" />
+          ) : (
+            workout.description && (
+              <p className="mt-1 line-clamp-2 whitespace-pre-wrap text-[11px] leading-relaxed text-muted">
+                {workout.description}
+              </p>
+            )
           )}
         </div>
       </div>
@@ -480,6 +573,9 @@ function CalendarView({
           <p className="mt-2 text-sm text-muted">
             The last 7 days of training, and what's planned next.
           </p>
+          <div className="mt-4">
+            <ZoneLegend />
+          </div>
         </div>
 
         <button

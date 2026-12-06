@@ -689,6 +689,7 @@ mod tests {
             intensity_pct: Some(82.0),
             source: None,
             note: None,
+            ..Default::default()
         }
     }
 
@@ -750,6 +751,7 @@ mod tests {
             intensity_pct: None,
             source: None,
             note: None,
+            ..Default::default()
         };
         assert_eq!(
             describe_activity(&bare),

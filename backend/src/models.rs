@@ -31,8 +31,12 @@ pub struct Wellness {
 }
 
 /// A completed activity.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Activity {
+    /// intervals.icu's activity id, needed to fetch its streams. It is a
+    /// string in the API because ids do not fit in a 32-bit number.
+    #[serde(skip_serializing)]
+    pub id: Option<String>,
     /// Local start time, e.g. `2026-11-14T07:30:00`.
     pub start_date_local: Option<String>,
     pub name: Option<String>,
@@ -58,6 +62,24 @@ pub struct Activity {
     /// Intensity as a percentage of FTP: `82.0` is IF 0.82.
     #[serde(rename = "icu_intensity")]
     pub intensity_pct: Option<f64>,
+    /// FTP in watts used for this activity's power zones.
+    #[serde(rename = "icu_ftp", skip_serializing)]
+    pub ftp: Option<f64>,
+    /// Upper bound of each power zone, as a percentage of FTP.
+    #[serde(rename = "icu_power_zones", skip_serializing)]
+    pub power_zones: Option<Vec<f64>>,
+    /// Upper bound of each heart-rate zone, in bpm.
+    #[serde(rename = "icu_hr_zones", skip_serializing)]
+    pub hr_zones: Option<Vec<f64>>,
+    /// Lactate threshold heart rate, in bpm.
+    #[serde(skip_serializing)]
+    pub lthr: Option<f64>,
+    /// Threshold pace, in metres per second.
+    #[serde(skip_serializing)]
+    pub threshold_pace: Option<f64>,
+    /// Upper bound of each pace zone, as a percentage of threshold speed.
+    #[serde(skip_serializing)]
+    pub pace_zones: Option<Vec<f64>>,
     /// Where intervals.icu got the activity, e.g. `STRAVA`, `GARMIN_CONNECT`.
     pub source: Option<String>,
     /// intervals.icu's marker on Strava stubs: "STRAVA activities are not
@@ -85,6 +107,53 @@ pub struct Event {
     /// Planned moving time in seconds.
     pub moving_time: Option<f64>,
     pub external_id: Option<String>,
+    /// Structured steps intervals.icu derives from the workout text. The UI
+    /// draws these instead of the text, so it is not serialised.
+    #[serde(skip_serializing)]
+    pub workout_doc: Option<WorkoutDoc>,
+}
+
+/// The resolved structure of a planned workout. Only the fields the intensity
+/// profile reads are declared.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorkoutDoc {
+    pub steps: Option<Vec<WorkoutStep>>,
+    pub ftp: Option<f64>,
+    pub lthr: Option<f64>,
+    pub threshold_pace: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorkoutStep {
+    /// Seconds. intervals.icu resolves distance-based steps to a duration.
+    pub duration: Option<f64>,
+    pub distance: Option<f64>,
+    /// Repeat count for `steps`; `None` means once.
+    pub reps: Option<u32>,
+    pub steps: Option<Vec<WorkoutStep>>,
+    pub power: Option<Target>,
+    pub hr: Option<Target>,
+    pub pace: Option<Target>,
+}
+
+/// A step target, e.g. `{"value": 85, "units": "%ftp"}` or
+/// `{"start": 55, "end": 75, "units": "%ftp"}` for a ramp.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Target {
+    pub value: Option<f64>,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub units: Option<String>,
+}
+
+/// One data channel of an activity, e.g. `time`, `watts` or `heartrate`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Stream {
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Missing samples (a dropped HR strap, a paused device) arrive as null.
+    #[serde(default)]
+    pub data: Vec<Option<f64>>,
 }
 
 impl Event {

@@ -20,6 +20,7 @@ use crate::{
     summary::{self, Summary},
     config::Config,
     models::{Activity, Event},
+    intensity,
     weekly,
 };
 
@@ -56,8 +57,26 @@ struct CalendarQuery {
 #[derive(Serialize)]
 struct CalendarResponse {
     as_of: NaiveDate,
-    activities: Vec<Activity>,
-    planned: Vec<Event>,
+    activities: Vec<CalendarActivity>,
+    planned: Vec<CalendarEvent>,
+}
+
+/// A completed session plus the coloured intensity profile the calendar draws.
+#[derive(Serialize)]
+struct CalendarActivity {
+    #[serde(flatten)]
+    activity: Activity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<intensity::Profile>,
+}
+
+/// A planned session plus its profile, read from the structured workout.
+#[derive(Serialize)]
+struct CalendarEvent {
+    #[serde(flatten)]
+    event: Event,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<intensity::Profile>,
 }
 
 #[derive(Deserialize)]
@@ -482,10 +501,29 @@ async fn calendar(
         )
     })?;
 
+    let profiles = intensity::activity_profiles(&state.client, &activities).await;
+    let activities = activities
+        .into_iter()
+        .zip(profiles)
+        .map(|(activity, profile)| CalendarActivity { activity, profile })
+        .collect();
+
+    let planned = events
+        .into_iter()
+        .filter(Event::is_workout)
+        .map(|event| CalendarEvent {
+            profile: event
+                .workout_doc
+                .as_ref()
+                .and_then(intensity::profile_for_planned),
+            event,
+        })
+        .collect();
+
     Ok(Json(CalendarResponse {
         as_of,
         activities,
-        planned: events.into_iter().filter(Event::is_workout).collect(),
+        planned,
     }))
 }
 

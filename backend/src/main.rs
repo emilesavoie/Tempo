@@ -3,6 +3,7 @@ mod client;
 mod config;
 mod chat;
 mod history;
+mod intensity;
 mod models;
 mod planner;
 mod readiness;

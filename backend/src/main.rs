@@ -2,6 +2,7 @@ mod calendar;
 mod client;
 mod config;
 mod chat;
+mod history;
 mod models;
 mod planner;
 mod readiness;

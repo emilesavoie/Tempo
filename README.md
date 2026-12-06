@@ -20,8 +20,13 @@ by the backend and written to `tricoach.toml`.
 
 ### AI Coach
 Ask about training volume, workouts, recovery or periodization. The backend
-sends the question, the current plan context and recent dashboard data to the
-Gemini API, then returns the answer to the chat UI.
+sends the conversation, the coach's memory, the current plan context and recent
+dashboard data to the Gemini API, then returns the answer to the chat UI.
+
+Conversations are saved, so the sidebar lists every earlier chat and you can
+reopen one at any point. The coach also keeps a small `memory.md` of durable
+facts (race goals, thresholds, injuries, schedule limits) so it still knows
+them in a new conversation without replaying old transcripts.
 
 ## Architecture
 
@@ -32,6 +37,7 @@ Tempo/
 │   │   ├── api/mod.rs          # HTTP routes (dashboard, config, chat)
 │   │   ├── chat.rs             # Gemini-backed coach
 │   │   ├── config.rs           # tricoach.toml load / save / validate
+│   │   ├── history.rs          # saved conversations + coach memory
 │   │   ├── planner.rs          # season skeleton (phase + hours)
 │   │   ├── readiness.rs        # GO / EASY / REST rules
 │   │   └── ...
@@ -166,16 +172,17 @@ docker compose up -d --build
 | http://localhost:3000 | Backend API directly |
 
 Both host ports must be free; override the host side with `FRONTEND_PORT` /
-`BACKEND_PORT` if they are not. Saved settings are stored in the `tempo-config`
-named volume at `/app/config/tricoach.toml`, so they survive container
-restarts. See [DEPLOYMENT.md](DEPLOYMENT.md) for logs and troubleshooting.
+`BACKEND_PORT` if they are not. Saved settings, conversations and the coach
+memory are stored in the `tempo-config` named volume under `/app/config`, so
+they survive container restarts. See [DEPLOYMENT.md](DEPLOYMENT.md) for logs and troubleshooting.
 
 ## AI Coach
 
-`POST /api/chat/stream` accepts `{"query": "..."}`. When `GEMINI_API_KEY` is
-set, the backend calls Gemini's `generateContent` endpoint and returns the
-answer as one text body (the route name is historical; it is not SSE). Without
-a key the reply explains how to configure one.
+`POST /api/chat/stream` accepts `{"query": "..."}` and, to continue an
+existing conversation, `{"query": "...", "conversation_id": "..."}`. When
+`GEMINI_API_KEY` is set, the backend calls Gemini's `generateContent` endpoint
+and returns the answer as one text body (the route name is historical; it is
+not SSE). Without a key the reply explains how to configure one.
 
 The prompt includes the configured race, current phase and target hours, plus
 recent fitness (CTL / ATL / TSB), weekly volume, the readiness verdict and the
@@ -185,9 +192,26 @@ instructed to analyse those numbers directly instead of asking for them, to trea
 the newest entry as "my last workout" even when it has few metrics (a manually
 logged session, say), and never to substitute an older session for it. Gemini 3
 requests ask for the `low` thinking level, since thinking tokens count against
-the output limit and higher levels blow past the request timeout. Chats
-are single-turn: each question is answered from a fresh 28-day fetch, with no
-memory of earlier messages and no writes to your intervals.icu calendar.
+the output limit and higher levels blow past the request timeout.
+
+Each exchange is appended to a conversation file, and the last 12 messages (at
+most 6,000 characters) are sent back to Gemini with the new question, so the
+coach follows a discussion across turns. Older turns are dropped rather than
+replayed on every request. To carry facts across conversations, the model may
+end a reply with a `[tricoach-memory]...[/tricoach-memory]` block. That block is
+stripped from the answer, its lines are appended to `memory.md`, and a bounded
+version of that file goes into every prompt. The notes can be read and edited
+from the "Coach memory" button in the chat sidebar.
+
+Both files live beside `tricoach.toml` (the `tempo-config` volume in Docker), so
+history and memory survive restarts:
+
+| File | Contents |
+|---|---|
+| `chat-history.json` | Every conversation, newest first (capped at 200) |
+| `memory.md` | The coach's durable notes (capped at 200 notes, newest kept) |
+
+Nothing is written to your intervals.icu calendar by chatting.
 
 ## CLI
 
@@ -215,7 +239,12 @@ cargo run --manifest-path backend/Cargo.toml -- write-test
 | `/api/dashboard?days=28` | GET | Training data from intervals.icu |
 | `/api/config` | GET | Current config, or `null` if none exists |
 | `/api/config` | PUT | Validate, persist and apply a config |
-| `/api/chat/stream` | POST | AI Coach reply (plain text body) |
+| `/api/chat/stream` | POST | AI Coach reply (plain text body); optional `conversation_id` |
+| `/api/chat/conversations` | GET | Saved conversations, newest first |
+| `/api/chat/conversations/{id}` | GET | One conversation with its messages |
+| `/api/chat/conversations/{id}` | DELETE | Delete a conversation |
+| `/api/memory` | GET | The coach's memory file |
+| `/api/memory` | PUT | Replace the coach's memory (`{"text": "..."}`) |
 
 ## Development Checks
 

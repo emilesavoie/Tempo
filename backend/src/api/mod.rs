@@ -2,19 +2,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{header, Method, StatusCode},
     routing::{get, post},
     Json, Router,
 };
-use chrono::{Duration, Local, NaiveDate};
+use chrono::{Duration, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     calendar::{self, WorkoutProposal},
     client::IntervalsClient,
     chat::ChatHandler,
+    history::{self, Role},
     readiness::{self, Readiness, Thresholds},
     summary::{self, Summary},
     config::Config,
@@ -31,6 +32,10 @@ struct AppState {
     config: RwLock<Option<Config>>,
     /// Where `PUT /api/config` writes changes.
     config_path: PathBuf,
+    /// Conversations and coach memory, stored beside the config file.
+    store: history::Store,
+    /// Serialises writing the history file; only one writer at a time.
+    history_lock: Mutex<()>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +46,9 @@ struct DashboardQuery {
 #[derive(Deserialize)]
 struct ChatRequest {
     query: String,
+    /// Continue this conversation instead of starting a new one.
+    #[serde(default)]
+    conversation_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -57,7 +65,25 @@ struct ChatResponse {
     /// Nothing is written to the calendar until they accept it.
     #[serde(skip_serializing_if = "Option::is_none")]
     proposal: Option<WorkoutProposal>,
+    /// The conversation this exchange was stored in, if it could be saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
+
+#[derive(Serialize)]
+struct MemoryResponse {
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct MemoryRequest {
+    text: String,
+}
+
+/// The memory file is for notes, not a transcript; keep it small by hand too.
+const MAX_MEMORY_CHARS: usize = 20_000;
 
 /// Body of `POST /api/workouts`: the proposal the athlete confirmed.
 #[derive(Deserialize)]
@@ -88,6 +114,17 @@ async fn handle_chat_stream(
     Json(request): Json<ChatRequest>,
 ) -> Json<ChatResponse> {
     let config = state.config.read().await.clone();
+    let query = request.query.trim().to_string();
+
+    // The earlier messages of this conversation, so the coach can follow it.
+    let earlier_messages = request
+        .conversation_id
+        .as_deref()
+        .and_then(|id| state.store.get(id))
+        .map(|conversation| conversation.messages)
+        .unwrap_or_default();
+    // Only the durable notes, never old transcripts, are added to every prompt.
+    let memory = state.store.memory_for_prompt();
 
     // Fetch dashboard data for context
     let as_of = Local::now().date_naive();
@@ -114,8 +151,14 @@ async fn handle_chat_stream(
     };
 
     let chat_handler = ChatHandler::new(config);
-    let response = match chat_handler
-        .handle_streaming(request.query, dashboard_data, &activities)
+    let (reply, proposal) = match chat_handler
+        .handle_streaming(
+            query.clone(),
+            dashboard_data,
+            &activities,
+            &earlier_messages,
+            &memory,
+        )
         .await
     {
         Ok(mut stream) => {
@@ -124,10 +167,20 @@ async fn handle_chat_stream(
                 full_response.push_str(&chunk);
             }
 
+            // Memory notes are split off first; the workout proposal is always
+            // the last block of the reply.
+            let (reply, notes) = crate::chat::split_memory(full_response);
+            if !notes.is_empty() {
+                match state.store.add_memory_notes(&notes) {
+                    Ok(added) => eprintln!("coach saved {added} memory note(s)"),
+                    Err(err) => eprintln!("could not write the coach memory: {err:#}"),
+                }
+            }
+
             // The visible answer is separated from the proposed session. The
             // date is checked here, against the server clock, because the
             // model's idea of "tomorrow" is not trustworthy.
-            let (reply, proposal) = crate::chat::split_proposal(full_response);
+            let (reply, proposal) = crate::chat::split_proposal(reply);
             let proposal = proposal.and_then(|proposal| {
                 match proposal.validate(Local::now().date_naive()) {
                     Ok(proposal) => Some(proposal),
@@ -138,15 +191,130 @@ async fn handle_chat_stream(
                 }
             });
 
-            ChatResponse { reply, proposal }
+            (reply, proposal)
         }
-        Err(e) => ChatResponse {
-            reply: format!("Error: {e}"),
-            proposal: None,
-        },
+        Err(err) => (format!("Error: {err}"), None),
     };
 
-    Json(response)
+    // The conversation is saved even when the answer is an error message, so
+    // the athlete can reopen it and read what happened.
+    let saved = save_exchange(
+        &state,
+        request.conversation_id.as_deref(),
+        &query,
+        &reply,
+        proposal.clone(),
+    )
+    .await;
+
+    Json(ChatResponse {
+        reply,
+        proposal,
+        conversation_id: saved.as_ref().map(|(id, _)| id.clone()),
+        title: saved.map(|(_, title)| title),
+    })
+}
+
+/// Appends the exchange to its conversation and returns the id and title.
+/// A history failure is logged instead of failing the answer.
+async fn save_exchange(
+    state: &AppState,
+    conversation_id: Option<&str>,
+    query: &str,
+    reply: &str,
+    proposal: Option<WorkoutProposal>,
+) -> Option<(String, String)> {
+    let _guard = state.history_lock.lock().await;
+
+    let user = history::Message {
+        role: Role::User,
+        content: query.to_string(),
+        at: Utc::now(),
+        proposal: None,
+    };
+    let assistant = history::Message {
+        role: Role::Assistant,
+        content: reply.to_string(),
+        at: Utc::now(),
+        proposal,
+    };
+
+    match state
+        .store
+        .append_exchange(conversation_id, query, user, assistant)
+    {
+        Ok(conversation) => Some((conversation.id, conversation.title)),
+        Err(err) => {
+            eprintln!("could not save the chat history: {err:#}");
+            None
+        }
+    }
+}
+
+/// The conversation list for the chat sidebar, newest first.
+async fn list_conversations(
+    State(state): State<Arc<AppState>>,
+) -> Json<Vec<history::ConversationSummary>> {
+    Json(state.store.list())
+}
+
+/// One full conversation, including its messages.
+async fn get_conversation(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<history::Conversation>, (StatusCode, String)> {
+    state
+        .store
+        .get(&id)
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "no such conversation".to_string()))
+}
+
+async fn delete_conversation(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let _guard = state.history_lock.lock().await;
+    match state.store.delete(&id) {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err((StatusCode::NOT_FOUND, "no such conversation".to_string())),
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not delete the conversation: {err:#}"),
+        )),
+    }
+}
+
+/// The coach's long-term memory, as shown in the chat sidebar.
+async fn get_memory(State(state): State<Arc<AppState>>) -> Json<MemoryResponse> {
+    Json(MemoryResponse {
+        text: state.store.memory(),
+    })
+}
+
+/// Replaces the coach's memory, so notes can be corrected or removed.
+async fn put_memory(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<MemoryRequest>,
+) -> Result<Json<MemoryResponse>, (StatusCode, String)> {
+    if request.text.chars().count() > MAX_MEMORY_CHARS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("the coach memory must stay under {MAX_MEMORY_CHARS} characters"),
+        ));
+    }
+
+    let _guard = state.history_lock.lock().await;
+    state.store.write_memory(&request.text).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not write the coach memory: {err:#}"),
+        )
+    })?;
+
+    Ok(Json(MemoryResponse {
+        text: request.text,
+    }))
 }
 
 /// Writes a confirmed workout to the intervals.icu calendar. Idempotent per
@@ -220,10 +388,20 @@ pub fn router(
     config_path: PathBuf,
     config: Option<Config>,
 ) -> Router {
+    // History and memory live next to `tricoach.toml`, so the Docker volume
+    // that persists the settings persists the conversations too.
+    let data_dir = config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
     let state = Arc::new(AppState {
         client,
         config: RwLock::new(config),
         config_path,
+        store: history::Store::new(data_dir),
+        history_lock: Mutex::new(()),
     });
 
     // CORS layer - allow all origins for local development
@@ -239,6 +417,12 @@ pub fn router(
         .route("/api/dashboard", get(dashboard))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/chat/stream", post(handle_chat_stream))
+        .route("/api/chat/conversations", get(list_conversations))
+        .route(
+            "/api/chat/conversations/{id}",
+            get(get_conversation).delete(delete_conversation),
+        )
+        .route("/api/memory", get(get_memory).put(put_memory))
         .route("/api/workouts", post(create_workout))
         .layer(cors)
         .with_state(state)

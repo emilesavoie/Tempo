@@ -1,5 +1,16 @@
-import { useState, useEffect, useRef } from "react";
-import { Send, Sparkles, User, Bot, Clock3 } from "lucide-react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import {
+  Send,
+  Sparkles,
+  User,
+  Bot,
+  Clock3,
+  Plus,
+  MessageSquare,
+  Trash2,
+  BookOpen,
+  X,
+} from "lucide-react";
 
 // -----------------------------------------------------------------------------
 // Chat Message Types
@@ -23,9 +34,34 @@ interface ChatMessage {
   proposalState?: "saved" | "dismissed";
 }
 
+/** A conversation as stored by the backend. */
+interface StoredMessage {
+  role: "user" | "assistant";
+  content: string;
+  at: string;
+  proposal?: WorkoutProposal;
+}
+
+interface ConversationSummary {
+  id: string;
+  title: string;
+  updated_at: string;
+  message_count: number;
+}
+
+interface Conversation {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  messages: StoredMessage[];
+}
+
 type ChatResponse = {
   reply: string;
   proposal?: WorkoutProposal;
+  conversation_id?: string;
+  title?: string;
 };
 
 // -----------------------------------------------------------------------------
@@ -52,6 +88,18 @@ function formatProposalDate(date: string): string {
     weekday: "long",
     month: "short",
     day: "numeric",
+  });
+}
+
+function formatWhen(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
   });
 }
 
@@ -125,6 +173,13 @@ function ChatInterface({ active = true }: { active?: boolean }) {
   const [inputValue, setInputValue] = useState("");
   const [isTyping, setIsTyping] = useState(false);
   const [savingProposal, setSavingProposal] = useState<string | null>(null);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [loadingConversation, setLoadingConversation] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryDraft, setMemoryDraft] = useState("");
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   // Auto-scroll to the newest message, including when the tab is reopened.
@@ -132,6 +187,34 @@ function ChatInterface({ active = true }: { active?: boolean }) {
     if (!active) return;
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, isTyping, active]);
+
+  const refreshConversations = useCallback(async () => {
+    try {
+      const response = await fetch("/api/chat/conversations");
+      if (!response.ok) return;
+      setConversations(await response.json());
+    } catch {
+      // The list is a convenience; chatting still works without it.
+    }
+  }, []);
+
+  // Load the saved conversations once, when the chat first mounts.
+  useEffect(() => {
+    let cancelled = false;
+
+    fetch("/api/chat/conversations")
+      .then((response) => (response.ok ? response.json() : []))
+      .then((list: ConversationSummary[]) => {
+        if (!cancelled) setConversations(list);
+      })
+      .catch(() => {
+        // The list is optional; chatting still works without it.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const appendMessage = (
     role: ChatMessage["role"],
@@ -158,7 +241,55 @@ function ChatInterface({ active = true }: { active?: boolean }) {
     );
   };
 
-  // Send the question to the backend, which talks to Gemini when configured.
+  // Reopen a stored conversation.
+  const loadConversation = async (id: string) => {
+    if (isTyping) return;
+    setLoadingConversation(true);
+
+    try {
+      const response = await fetch(`/api/chat/conversations/${id}`);
+      if (!response.ok) throw new Error(`Request failed with status ${response.status}`);
+
+      const body: Conversation = await response.json();
+      setConversationId(body.id);
+      setMessages(
+        body.messages.map((message, index) => ({
+          id: `${body.id}-${index}`,
+          role: message.role,
+          content: message.content,
+          timestamp: new Date(message.at),
+          proposal: message.proposal,
+        })),
+      );
+    } catch {
+      // Leave the current view alone if the conversation cannot be loaded.
+    } finally {
+      setLoadingConversation(false);
+    }
+  };
+
+  const startNewChat = () => {
+    if (isTyping) return;
+    setConversationId(null);
+    setMessages([]);
+    setInputValue("");
+  };
+
+  const deleteConversation = async (id: string) => {
+    if (isTyping) return;
+    if (!window.confirm("Delete this conversation?")) return;
+
+    try {
+      await fetch(`/api/chat/conversations/${id}`, { method: "DELETE" });
+      if (conversationId === id) startNewChat();
+      await refreshConversations();
+    } catch {
+      // Nothing to do: the list will show the conversation again on refresh.
+    }
+  };
+
+  // Send the question to the backend, which keeps the conversation on disk and
+  // talks to Gemini when configured.
   const sendMessage = async (raw: string) => {
     const text = raw.trim();
     if (!text || isTyping) return;
@@ -171,7 +302,7 @@ function ChatInterface({ active = true }: { active?: boolean }) {
       const response = await fetch("/api/chat/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: text }),
+        body: JSON.stringify({ query: text, conversation_id: conversationId }),
       });
 
       if (!response.ok) {
@@ -181,6 +312,9 @@ function ChatInterface({ active = true }: { active?: boolean }) {
 
       const body: ChatResponse = await response.json();
       appendMessage("assistant", body.reply, body.proposal);
+
+      if (body.conversation_id) setConversationId(body.conversation_id);
+      void refreshConversations();
     } catch (err) {
       appendMessage(
         "assistant",
@@ -231,173 +365,359 @@ function ChatInterface({ active = true }: { active?: boolean }) {
     }
   };
 
+  // The coach's long-term memory is a plain notes file; show and edit it.
+  const openMemory = async () => {
+    setMemoryOpen(true);
+    setMemoryError(null);
+
+    try {
+      const response = await fetch("/api/memory");
+      if (!response.ok) throw new Error("load failed");
+      const body: { text: string } = await response.json();
+      setMemoryDraft(body.text ?? "");
+    } catch {
+      setMemoryError("Could not load the coach memory.");
+    }
+  };
+
+  const saveMemory = async () => {
+    setMemorySaving(true);
+    setMemoryError(null);
+
+    try {
+      const response = await fetch("/api/memory", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: memoryDraft }),
+      });
+
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(detail || `Request failed with status ${response.status}`);
+      }
+
+      setMemoryOpen(false);
+    } catch (err) {
+      setMemoryError(
+        err instanceof Error ? err.message : "Could not save the coach memory.",
+      );
+    } finally {
+      setMemorySaving(false);
+    }
+  };
+
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     void sendMessage(inputValue);
   };
 
+  const currentTitle =
+    conversations.find((conversation) => conversation.id === conversationId)
+      ?.title ?? "New conversation";
+
   return (
-    <div className={`h-full flex-col bg-[#0A0A0B] ${active ? "flex" : "hidden"}`}>
-      <header className="border-b border-border px-6 py-4">
-        <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-accent text-[#0A0A0B]">
-            <Sparkles size={20} strokeWidth={2.5} />
-          </div>
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight">Tempo AI Coach</h1>
-            <p className="text-xs text-muted">Your triathlon training assistant</p>
-          </div>
+    <div className={`h-full bg-[#0A0A0B] ${active ? "flex" : "hidden"}`}>
+      {/* Saved conversations */}
+      <aside className="flex w-52 shrink-0 flex-col border-r border-border bg-[#0A0A0B] md:w-60">
+        <div className="border-b border-border p-3">
+          <button
+            type="button"
+            onClick={startNewChat}
+            disabled={isTyping}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-border bg-[#141416] px-3 py-2 text-xs font-medium transition hover:border-accent/50 hover:bg-[#26262A] disabled:opacity-50"
+          >
+            <Plus size={14} />
+            New chat
+          </button>
         </div>
-      </header>
 
-      <div className="flex-1 overflow-y-auto px-6 py-4">
-        <div className="space-y-4">
-          {messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex gap-4 ${msg.role === "user" ? "flex-row-reverse" : ""}`}
-            >
-              <div
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
-                  msg.role === "user"
-                    ? "bg-[#26262A]"
-                    : "bg-accent text-[#0A0A0B]"
-                }`}
-              >
-                {msg.role === "user" ? (
-                  <User size={16} className="text-muted" />
-                ) : (
-                  <Bot size={16} className="text-[#0A0A0B]" />
-                )}
-              </div>
+        <div className="flex-1 overflow-y-auto px-2 py-3">
+          <p className="px-2 pb-2 text-[10px] font-semibold tracking-[0.18em] text-muted">
+            CONVERSATIONS
+          </p>
 
-              <div
-                className={`max-w-[70%] rounded-2xl px-5 py-4 ${
-                  msg.role === "user"
-                    ? "bg-accent text-[#0A0A0B]"
-                    : "bg-surface"
-                }`}
-              >
-                <div className="whitespace-pre-wrap text-sm leading-relaxed">
-                  {msg.content}
-                </div>
-
-                <p className="mt-3 text-xs opacity-60">
-                  {msg.timestamp.toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}
-                </p>
-
-                {msg.proposal && (
-                  <ProposalCard
-                    proposal={msg.proposal}
-                    state={msg.proposalState}
-                    saving={savingProposal === msg.id}
-                    onConfirm={() => {
-                      if (msg.proposal) void confirmWorkout(msg, msg.proposal);
-                    }}
-                    onDismiss={() =>
-                      updateMessage(msg.id, { proposalState: "dismissed" })
-                    }
-                  />
-                )}
-              </div>
-            </div>
-          ))}
-
-          {isTyping && (
-            <div className="flex gap-4">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-[#0A0A0B]">
-                <Bot size={16} className="text-[#0A0A0B]" />
-              </div>
-
-              <div className="max-w-[70%] rounded-2xl rounded-tl-none bg-surface px-5 py-4">
-                <div className="flex items-center gap-2">
-                  <Clock3 size={16} className="text-muted" />
-                  <span className="text-sm text-muted animate-pulse">
-                    Thinking...
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div ref={messagesEndRef} />
-        </div>
-      </div>
-
-      {messages.length === 0 && (
-        <div className="border-t border-border px-6 py-6">
-          <div className="mx-auto flex w-full max-w-xl flex-col items-center text-center">
-            <div className="mb-4 rounded-full bg-[#26262A]/50 p-4">
-              <Bot size={40} className="text-muted" />
-            </div>
-            <h2 className="text-lg font-medium">Welcome to Tempo AI Coach</h2>
-            <p className="mt-2 max-w-md text-sm text-muted">
-              Ask me anything about your triathlon training, from workout plans
-              to recovery tips.
+          {conversations.length === 0 ? (
+            <p className="px-2 text-xs leading-relaxed text-muted">
+              No saved conversations yet.
             </p>
+          ) : (
+            <ul className="space-y-1">
+              {conversations.map((conversation) => (
+                <li key={conversation.id} className="group relative">
+                  <button
+                    type="button"
+                    onClick={() => void loadConversation(conversation.id)}
+                    className={`w-full rounded-lg px-2 py-2 pr-8 text-left transition ${
+                      conversation.id === conversationId
+                        ? "bg-[#26262A] text-accent"
+                        : "text-[#A1A1A6] hover:bg-[#141416] hover:text-white"
+                    }`}
+                  >
+                    <span className="flex items-start gap-1.5">
+                      <MessageSquare size={12} className="mt-0.5 shrink-0" />
+                      <span className="min-w-0">
+                        <span className="block truncate text-xs">
+                          {conversation.title}
+                        </span>
+                        <span className="mt-0.5 block text-[10px] text-muted">
+                          {formatWhen(conversation.updated_at)}
+                        </span>
+                      </span>
+                    </span>
+                  </button>
 
-            <form onSubmit={handleSubmit} className="relative mt-6 w-full">
+                  <button
+                    type="button"
+                    onClick={() => void deleteConversation(conversation.id)}
+                    title="Delete conversation"
+                    className="absolute right-1 top-2 rounded p-1 text-muted opacity-0 transition hover:text-white group-hover:opacity-100 focus:opacity-100"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="border-t border-border p-3">
+          <button
+            type="button"
+            onClick={() => void openMemory()}
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-xs text-muted transition hover:bg-[#141416] hover:text-white"
+          >
+            <BookOpen size={14} />
+            Coach memory
+          </button>
+        </div>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="border-b border-border px-6 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent text-[#0A0A0B]">
+              <Sparkles size={20} strokeWidth={2.5} />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-xl font-semibold tracking-tight">
+                Tempo AI Coach
+              </h1>
+              <p className="truncate text-xs text-muted">{currentTitle}</p>
+            </div>
+          </div>
+        </header>
+
+        <div className="flex-1 overflow-y-auto px-6 py-4">
+          <div className="space-y-4">
+            {messages.map((msg) => (
+              <div
+                key={msg.id}
+                className={`flex gap-4 ${msg.role === "user" ? "flex-row-reverse" : ""}`}
+              >
+                <div
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
+                    msg.role === "user"
+                      ? "bg-[#26262A]"
+                      : "bg-accent text-[#0A0A0B]"
+                  }`}
+                >
+                  {msg.role === "user" ? (
+                    <User size={16} className="text-muted" />
+                  ) : (
+                    <Bot size={16} className="text-[#0A0A0B]" />
+                  )}
+                </div>
+
+                <div
+                  className={`max-w-[70%] rounded-2xl px-5 py-4 ${
+                    msg.role === "user"
+                      ? "bg-accent text-[#0A0A0B]"
+                      : "bg-surface"
+                  }`}
+                >
+                  <div className="whitespace-pre-wrap text-sm leading-relaxed">
+                    {msg.content}
+                  </div>
+
+                  <p className="mt-3 text-xs opacity-60">
+                    {msg.timestamp.toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </p>
+
+                  {msg.proposal && (
+                    <ProposalCard
+                      proposal={msg.proposal}
+                      state={msg.proposalState}
+                      saving={savingProposal === msg.id}
+                      onConfirm={() => {
+                        if (msg.proposal) void confirmWorkout(msg, msg.proposal);
+                      }}
+                      onDismiss={() =>
+                        updateMessage(msg.id, { proposalState: "dismissed" })
+                      }
+                    />
+                  )}
+                </div>
+              </div>
+            ))}
+
+            {loadingConversation && (
+              <div className="flex items-center gap-2 px-1 text-xs text-muted">
+                <Clock3 size={14} className="animate-pulse" />
+                Loading conversation...
+              </div>
+            )}
+
+            {isTyping && (
+              <div className="flex gap-4">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-[#0A0A0B]">
+                  <Bot size={16} className="text-[#0A0A0B]" />
+                </div>
+
+                <div className="max-w-[70%] rounded-2xl rounded-tl-none bg-surface px-5 py-4">
+                  <div className="flex items-center gap-2">
+                    <Clock3 size={16} className="text-muted" />
+                    <span className="text-sm text-muted animate-pulse">
+                      Thinking...
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div ref={messagesEndRef} />
+          </div>
+        </div>
+
+        {messages.length === 0 && (
+          <div className="border-t border-border px-6 py-6">
+            <div className="mx-auto flex w-full max-w-xl flex-col items-center text-center">
+              <div className="mb-4 rounded-full bg-[#26262A]/50 p-4">
+                <Bot size={40} className="text-muted" />
+              </div>
+              <h2 className="text-lg font-medium">Welcome to Tempo AI Coach</h2>
+              <p className="mt-2 max-w-md text-sm text-muted">
+                Ask me anything about your triathlon training, from workout plans
+                to recovery tips.
+              </p>
+
+              <form onSubmit={handleSubmit} className="relative mt-6 w-full">
+                <input
+                  type="text"
+                  value={inputValue}
+                  onChange={(e) => setInputValue(e.target.value)}
+                  placeholder="Ask about your training..."
+                  className="w-full rounded-xl border border-border bg-[#141416] px-4 py-3 pr-12 text-sm placeholder:text-muted focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
+                />
+                <button
+                  type="submit"
+                  disabled={!inputValue.trim()}
+                  className="absolute right-2 top-2 rounded-lg p-2 text-muted transition hover:text-white disabled:opacity-40"
+                >
+                  <Send size={18} />
+                </button>
+              </form>
+
+              <p className="mt-4 text-xs text-muted">Try one of these:</p>
+
+              <div className="mt-2 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+                {suggestedPrompts.map((prompt, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => void sendMessage(prompt)}
+                    className="rounded-lg border border-border bg-[#141416] px-3 py-2 text-xs text-muted transition hover:border-accent/50 hover:bg-[#26262A] hover:text-white"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {messages.length > 0 && (
+          <form
+            onSubmit={handleSubmit}
+            className="border-t border-border bg-[#0A0A0B] px-6 py-4"
+          >
+            <div className="flex items-center gap-3">
               <input
                 type="text"
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
                 placeholder="Ask about your training..."
-                className="w-full rounded-xl border border-border bg-[#141416] px-4 py-3 pr-12 text-sm placeholder:text-muted focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
+                disabled={isTyping}
+                className="flex-1 rounded-xl border border-border bg-[#141416] px-4 py-3 text-sm placeholder:text-muted focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
               />
               <button
                 type="submit"
-                disabled={!inputValue.trim()}
-                className="absolute right-2 top-2 rounded-lg p-2 text-muted transition hover:text-white disabled:opacity-40"
+                disabled={isTyping || !inputValue.trim()}
+                className="flex items-center gap-2 rounded-xl bg-accent px-4 py-3 text-sm font-medium transition hover:bg-white/90 disabled:opacity-60"
               >
-                <Send size={18} />
+                <Send size={16} />
+                Send
               </button>
-            </form>
+            </div>
+          </form>
+        )}
+      </div>
 
-            <p className="mt-4 text-xs text-muted">Try one of these:</p>
+      {/* Coach memory editor */}
+      {memoryOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-lg rounded-xl border border-border bg-[#131315] p-5">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="font-semibold">Coach memory</h2>
+                <p className="mt-1 text-xs text-muted">
+                  Facts the coach keeps across conversations. Edit or remove
+                  anything that is wrong.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMemoryOpen(false)}
+                className="text-muted transition hover:text-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
 
-            <div className="mt-2 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
-              {suggestedPrompts.map((prompt, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => void sendMessage(prompt)}
-                  className="rounded-lg border border-border bg-[#141416] px-3 py-2 text-xs text-muted transition hover:border-accent/50 hover:bg-[#26262A] hover:text-white"
-                >
-                  {prompt}
-                </button>
-              ))}
+            <textarea
+              value={memoryDraft}
+              onChange={(e) => setMemoryDraft(e.target.value)}
+              rows={12}
+              spellCheck={false}
+              placeholder="No notes yet. Ask the coach something and it will save what matters."
+              className="mt-4 w-full resize-y rounded-lg border border-border bg-[#0A0A0B] p-3 text-xs leading-relaxed text-[#C7C7CC] placeholder:text-muted focus:border-accent/50 focus:outline-none"
+            />
+
+            {memoryError && (
+              <p className="mt-2 text-xs text-muted">{memoryError}</p>
+            )}
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setMemoryOpen(false)}
+                className="rounded-lg border border-border px-3 py-2 text-xs text-muted transition hover:bg-[#26262A]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void saveMemory()}
+                disabled={memorySaving}
+                className="rounded-lg bg-accent px-3 py-2 text-xs font-semibold text-[#0A0A0B] transition hover:bg-white/90 disabled:opacity-60"
+              >
+                {memorySaving ? "Saving..." : "Save memory"}
+              </button>
             </div>
           </div>
         </div>
-      )}
-
-      {messages.length > 0 && (
-        <form
-          onSubmit={handleSubmit}
-          className="border-t border-border bg-[#0A0A0B] px-6 py-4"
-        >
-          <div className="flex items-center gap-3">
-            <input
-              type="text"
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              placeholder="Ask about your training..."
-              disabled={isTyping}
-              className="flex-1 rounded-xl border border-border bg-[#141416] px-4 py-3 text-sm placeholder:text-muted focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-            />
-            <button
-              type="submit"
-              disabled={isTyping || !inputValue.trim()}
-              className="flex items-center gap-2 rounded-xl bg-accent px-4 py-3 text-sm font-medium transition hover:bg-white/90 disabled:opacity-60"
-            >
-              <Send size={16} />
-              Send
-            </button>
-          </div>
-        </form>
       )}
     </div>
   );

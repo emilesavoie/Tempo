@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::calendar::WorkoutProposal;
 use crate::config::Config;
+use crate::history::Message;
 use crate::models::Activity;
 use crate::planner;
 use crate::readiness::{Readiness, Verdict};
@@ -60,13 +61,16 @@ impl ChatHandler {
         user_query: String,
         dashboard_data: Option<(Summary, Readiness)>,
         activities: &[Activity],
+        earlier_messages: &[Message],
+        memory: &str,
     ) -> Result<mpsc::Receiver<String>> {
         let (tx, rx) = mpsc::channel::<String>(32);
-        let system_prompt = self.build_system_prompt(dashboard_data, activities);
+        let system_prompt =
+            self.build_system_prompt(dashboard_data, activities, earlier_messages, memory);
 
         let reply = match &self.api_key {
             Some(api_key) => match self
-                .call_gemini(api_key, &system_prompt, &user_query)
+                .call_gemini(api_key, &system_prompt, &user_query, earlier_messages)
                 .await
             {
                 Ok(text) if !text.trim().is_empty() => text,
@@ -95,12 +99,14 @@ impl ChatHandler {
         Ok(rx)
     }
 
-    /// Single-turn call to the Gemini `generateContent` endpoint.
+    /// One call to the Gemini `generateContent` endpoint, with the earlier
+    /// messages of the conversation sent along so the coach remembers them.
     async fn call_gemini(
         &self,
         api_key: &str,
         system_prompt: &str,
         user_query: &str,
+        earlier_messages: &[Message],
     ) -> Result<String> {
         let url = format!("{GEMINI_ENDPOINT}/{}:generateContent", self.model);
         let client = reqwest::Client::builder()
@@ -116,7 +122,7 @@ impl ChatHandler {
             &client,
             &url,
             api_key,
-            &request_body(system_prompt, user_query, level),
+            &request_body(system_prompt, earlier_messages, user_query, level),
         )
         .await?;
 
@@ -131,7 +137,7 @@ impl ChatHandler {
                 &client,
                 &url,
                 api_key,
-                &request_body(system_prompt, user_query, None),
+                &request_body(system_prompt, earlier_messages, user_query, None),
             )
             .await?;
         }
@@ -156,6 +162,8 @@ impl ChatHandler {
         &self,
         dashboard_data: Option<(Summary, Readiness)>,
         activities: &[Activity],
+        earlier_messages: &[Message],
+        memory: &str,
     ) -> String {
         let training = match &self.config {
             Some(cfg) => {
@@ -243,10 +251,26 @@ impl ChatHandler {
 
         let workouts = format_recent_activities(activities);
         let today = Local::now().date_naive();
+        let memory = if memory.trim().is_empty() {
+            "Coach memory: empty. Save durable facts as they come up.".to_string()
+        } else {
+            format!(
+                "Coach memory (notes you saved in earlier conversations; treat them as true \
+                 unless the athlete corrects them):\n{memory}"
+            )
+        };
+        let earlier = if earlier_messages.is_empty() {
+            "This is the first message of the conversation."
+        } else {
+            "The earlier messages of this conversation are included; use them to stay \
+             consistent, and don't ask again for something already answered."
+        };
 
         format!(
             "You are Tempo AI - a triathlon training coach assistant.\n\
              Today is {}.\n{training}\n{data}\n{workouts}\n\n\
+             {memory}\n\n\
+             {earlier}\n\n\
              Your role:\n\
              - Analyze workouts and suggest improvements\n\
              - Create training plans based on phases (base, build, peak, taper)\n\
@@ -270,11 +294,17 @@ impl ChatHandler {
              connecting the device (Garmin, Zwift, Wahoo...) to intervals.icu directly, \
              rather than asking the athlete to type the numbers back in. Use the provided \
              context when available. Be concise but helpful. Keep answers in plain text \
-             (no markdown tables).\n\n{SCHEDULING}",
+             (no markdown tables).\n\n{REMEMBERING}\n\n{SCHEDULING}",
             today.format("%A, %Y-%m-%d")
         )
     }
 }
+
+/// Appended to the system prompt: how the coach keeps its memory small.
+const REMEMBERING: &str = r#"Remembering:
+- The earlier messages of this conversation are sent with every question. Older messages may be trimmed, so keep anything that must survive in the memory file below.
+- When a durable fact about the athlete comes up (race goals, injuries, equipment, thresholds such as FTP or CSS, recurring schedule limits, strong preferences), append at the very end of your reply, on its own lines: [tricoach-memory]One short fact per line[/tricoach-memory]
+- Save only facts worth recalling weeks later, one line each, written as a plain sentence. Never save the transcript, a one-off question, or your own advice, and never mention the memory block to the athlete."#;
 
 /// Appended to the system prompt: how to propose a session the athlete can
 /// confirm. The block is stripped from the visible reply, so the prose stays
@@ -286,9 +316,63 @@ const SCHEDULING: &str = r#"Scheduling workouts:
 - The block is only a proposal. The athlete sees a confirm button and decides; never say a session is on their calendar until they confirm.
 - Only propose a date of today or later, and respect the phase and weekly hours above."#;
 
+const MEMORY_OPEN: &str = "[tricoach-memory]";
+const MEMORY_CLOSE: &str = "[/tricoach-memory]";
+/// At most this many notes are taken from one reply; more is a model loop.
+const MAX_NOTES_PER_REPLY: usize = 5;
+
 const PROPOSAL_OPEN: &str = "[tricoach-workout]";
 const PROPOSAL_CLOSE: &str = "[/tricoach-workout]";
 const UNREADABLE_PROPOSAL: &str = "_(That workout could not be read. Ask me to design it again.)_";
+
+/// Separates the visible answer from the facts the coach asked to remember.
+/// The block is stored in `memory.md` and never shown to the athlete.
+pub fn split_memory(reply: String) -> (String, Vec<String>) {
+    let mut visible = String::new();
+    let mut notes = Vec::new();
+    let mut rest = reply.as_str();
+
+    while let Some(start) = rest.find(MEMORY_OPEN) {
+        visible.push_str(&rest[..start]);
+        let body_start = start + MEMORY_OPEN.len();
+        let (body, after) = match rest[body_start..].find(MEMORY_CLOSE) {
+            Some(offset) => (
+                &rest[body_start..body_start + offset],
+                body_start + offset + MEMORY_CLOSE.len(),
+            ),
+            None => (&rest[body_start..], rest.len()),
+        };
+
+        for line in body.lines() {
+            let note = clean_note(line);
+            if !note.is_empty() && notes.len() < MAX_NOTES_PER_REPLY {
+                notes.push(note);
+            }
+        }
+        rest = &rest[after..];
+    }
+
+    visible.push_str(rest);
+    let visible = visible.trim().to_string();
+    if visible.is_empty() {
+        ("Noted.".to_string(), notes)
+    } else {
+        (visible, notes)
+    }
+}
+
+/// One memory note: trimmed, single-line, bounded.
+fn clean_note(note: &str) -> String {
+    let mut line = note.trim().trim_start_matches('-').trim().replace('\n', " ");
+    while line.contains("  ") {
+        line = line.replace("  ", " ");
+    }
+    if line.chars().count() > 300 {
+        line = line.chars().take(300).collect();
+        line.pop();
+    }
+    line
+}
 
 /// Separates the visible answer from the proposal block the model appends when
 /// it designs a session. The block never reaches the athlete as raw text.
@@ -340,9 +424,16 @@ fn thinking_level(model: &str) -> Option<&'static str> {
     }
 }
 
-/// Request body for `generateContent`.
+/// How many earlier messages are replayed to the model, and how much text in
+/// total. Beyond that the memory file carries the durable facts instead.
+const MAX_HISTORY_MESSAGES: usize = 12;
+const MAX_HISTORY_CHARS: usize = 6_000;
+
+/// Request body for `generateContent`: the assistant's earlier turns and the
+/// new question, oldest first.
 fn request_body(
     system_prompt: &str,
+    earlier_messages: &[Message],
     user_query: &str,
     thinking: Option<&str>,
 ) -> serde_json::Value {
@@ -354,16 +445,41 @@ fn request_body(
         generation["thinkingConfig"] = json!({ "thinkingLevel": level });
     }
 
+    let mut contents = history_contents(earlier_messages);
+    contents.push(json!({
+        "role": "user",
+        "parts": [{ "text": user_query }]
+    }));
+
     json!({
         "systemInstruction": {
             "parts": [{ "text": system_prompt }]
         },
-        "contents": [{
-            "role": "user",
-            "parts": [{ "text": user_query }]
-        }],
+        "contents": contents,
         "generationConfig": generation,
     })
+}
+
+/// The last few messages as Gemini `contents`, trimmed by count and by size.
+fn history_contents(earlier_messages: &[Message]) -> Vec<serde_json::Value> {
+    let skip = earlier_messages.len().saturating_sub(MAX_HISTORY_MESSAGES);
+    let mut recent: Vec<&Message> = earlier_messages[skip..].iter().collect();
+
+    let mut total: usize = recent.iter().map(|message| message.content.chars().count()).sum();
+    while total > MAX_HISTORY_CHARS && recent.len() > 1 {
+        let dropped = recent.remove(0);
+        total = total.saturating_sub(dropped.content.chars().count());
+    }
+
+    recent
+        .into_iter()
+        .map(|message| {
+            json!({
+                "role": message.role.gemini_name(),
+                "parts": [{ "text": message.content }]
+            })
+        })
+        .collect()
 }
 
 /// Sends one request and returns its status with the raw body.
@@ -680,7 +796,7 @@ mod tests {
 
     #[test]
     fn gemini_three_requests_ask_for_low_thinking() {
-        let body = request_body("sys", "q", thinking_level(DEFAULT_MODEL));
+        let body = request_body("sys", &[], "q", thinking_level(DEFAULT_MODEL));
         assert_eq!(
             body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "low"
@@ -693,7 +809,7 @@ mod tests {
 
     #[test]
     fn earlier_models_do_not_get_a_thinking_config() {
-        let body = request_body("sys", "q", thinking_level("gemini-2.5-flash"));
+        let body = request_body("sys", &[], "q", thinking_level("gemini-2.5-flash"));
         assert!(body["generationConfig"].get("thinkingConfig").is_none());
     }
 
@@ -718,7 +834,7 @@ mod tests {
             "Sherbrooke Running",
             "Run",
         )];
-        let prompt = handler.build_system_prompt(None, &activities);
+        let prompt = handler.build_system_prompt(None, &activities, &[], "");
         assert!(prompt.contains("most recent workout"), "{prompt}");
         assert!(prompt.contains("never push the athlete"), "{prompt}");
     }
@@ -761,7 +877,7 @@ mod tests {
             signals: Vec::new(),
         };
 
-        let prompt = handler.build_system_prompt(Some((summary, readiness)), &[]);
+        let prompt = handler.build_system_prompt(Some((summary, readiness)), &[], &[], "");
         assert!(prompt.contains("bike 1 sessions"), "{prompt}");
         assert!(prompt.contains("1.5h"), "{prompt}");
         assert!(prompt.contains("by sport"), "{prompt}");
@@ -796,7 +912,7 @@ mod tests {
             model: DEFAULT_MODEL.to_string(),
         };
         let stub: Activity = serde_json::from_str(STRAVA_STUB).unwrap();
-        let prompt = handler.build_system_prompt(None, &[stub]);
+        let prompt = handler.build_system_prompt(None, &[stub], &[], "");
         assert!(prompt.contains("Strava-synced session"), "{prompt}");
         assert!(prompt.contains("never a manual entry"), "{prompt}");
         assert!(prompt.contains("connecting the device"), "{prompt}");
@@ -846,7 +962,7 @@ mod tests {
             api_key: None,
             model: DEFAULT_MODEL.to_string(),
         };
-        let prompt = handler.build_system_prompt(None, &[]);
+        let prompt = handler.build_system_prompt(None, &[], &[], "");
         assert!(prompt.contains("Today is "), "{prompt}");
         assert!(prompt.contains("[tricoach-workout]"), "{prompt}");
         assert!(prompt.contains("Only propose a date of today or later"), "{prompt}");
@@ -864,5 +980,131 @@ mod tests {
         let line = describe_activity(&garmin);
         assert!(line.contains("virtualride"), "{line}");
         assert!(line.contains("1.0h"), "{line}");
+    }
+
+    fn stored(role: crate::history::Role, content: &str) -> Message {
+        Message {
+            role,
+            content: content.into(),
+            at: chrono::Utc::now(),
+            proposal: None,
+        }
+    }
+
+    #[test]
+    fn earlier_messages_are_sent_as_gemini_turns() {
+        use crate::history::Role;
+
+        let body = request_body(
+            "sys",
+            &[
+                stored(Role::User, "My FTP is 250W"),
+                stored(Role::Assistant, "Noted."),
+            ],
+            "What zones should I ride?",
+            None,
+        );
+
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[0]["parts"][0]["text"], "My FTP is 250W");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["text"], "Noted.");
+        assert_eq!(contents[2]["role"], "user");
+        assert_eq!(contents[2]["parts"][0]["text"], "What zones should I ride?");
+    }
+
+    #[test]
+    fn the_history_window_keeps_the_newest_messages() {
+        use crate::history::Role;
+
+        let history: Vec<Message> = (0..20)
+            .map(|i| stored(Role::User, &format!("message {i}")))
+            .collect();
+        let contents = history_contents(&history);
+
+        assert_eq!(contents.len(), MAX_HISTORY_MESSAGES);
+        assert_eq!(contents[0]["parts"][0]["text"], "message 8");
+        assert_eq!(contents[contents.len() - 1]["parts"][0]["text"], "message 19");
+    }
+
+    #[test]
+    fn oversized_history_is_trimmed_by_characters() {
+        use crate::history::Role;
+
+        let long = "x".repeat(MAX_HISTORY_CHARS / 2 + 100);
+        let history = vec![
+            stored(Role::User, &long),
+            stored(Role::Assistant, &long),
+            stored(Role::User, "newest question"),
+        ];
+        let contents = history_contents(&history);
+
+        assert!(contents.len() < 3, "{contents:?}");
+        assert_eq!(contents.last().unwrap()["parts"][0]["text"], "newest question");
+    }
+
+    #[test]
+    fn memory_notes_are_split_off_the_visible_reply() {
+        let reply = concat!(
+            "Nice work on the swim.\n\n",
+            "[tricoach-memory]FTP is 250W\n",
+            "Prefers long rides on Saturday[/tricoach-memory]"
+        );
+        let (visible, notes) = split_memory(reply.to_string());
+
+        assert_eq!(visible, "Nice work on the swim.");
+        assert_eq!(notes, vec!["FTP is 250W", "Prefers long rides on Saturday"]);
+    }
+
+    #[test]
+    fn a_reply_without_memory_is_unchanged() {
+        let reply = "Go easy today.";
+        let (visible, notes) = split_memory(reply.to_string());
+        assert_eq!(visible, reply);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn an_unclosed_memory_block_never_reaches_the_athlete() {
+        let reply = "Recovery first.\n[tricoach-memory]Sleep under 7h this week";
+        let (visible, notes) = split_memory(reply.to_string());
+        assert_eq!(visible, "Recovery first.");
+        assert_eq!(notes, vec!["Sleep under 7h this week"]);
+        assert!(!visible.contains("tricoach-memory"), "{visible}");
+    }
+
+    #[test]
+    fn memory_and_earlier_messages_reach_the_system_prompt() {
+        let handler = ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+        };
+        let prompt = handler.build_system_prompt(
+            None,
+            &[],
+            &[stored(crate::history::Role::User, "My race is Ironman Canada")],
+            "- 2026-12-01: Comfortable on the bike at 230W",
+        );
+
+        // The earlier message itself travels as a Gemini turn (tested above),
+        // so the prompt only has to point at it.
+        assert!(prompt.contains("Comfortable on the bike at 230W"), "{prompt}");
+        assert!(prompt.contains("tricoach-memory"), "{prompt}");
+        assert!(prompt.contains("earlier messages of this conversation"), "{prompt}");
+    }
+
+    #[test]
+    fn an_empty_memory_says_so_instead_of_inventing_notes() {
+        let handler = ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+        };
+        let prompt = handler.build_system_prompt(None, &[], &[], "");
+        assert!(prompt.contains("Coach memory: empty"), "{prompt}");
+        assert!(prompt.contains("This is the first message"), "{prompt}");
     }
 }

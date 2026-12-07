@@ -9,6 +9,7 @@ import {
   MessageSquare,
   Trash2,
   BookOpen,
+  Gauge,
   X,
 } from "lucide-react";
 
@@ -103,6 +104,114 @@ function formatWhen(iso: string): string {
   });
 }
 
+/** Gemini usage as measured by the backend, plus the limit Google reports. */
+type QuotaStatus = {
+  configured: boolean;
+  model: string;
+  requests_last_minute: number;
+  requests_last_24h: number;
+  minute_limit: number | null;
+  day_limit: number | null;
+  limit_scope: "minute" | "day" | null;
+  limited_until: string | null;
+  last_used_at: string | null;
+};
+
+/** Re-renders once a second while a reset time is in the future. */
+function useCountdown(until: string | null): string {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!until) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [until]);
+
+  if (!until) return "";
+  const seconds = Math.max(0, Math.round((new Date(until).getTime() - now) / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+
+  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  if (minutes > 0) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
+  return `${seconds}s`;
+}
+
+function QuotaMeter({ used, limit }: { used: number; limit: number | null }) {
+  if (!limit) return null;
+
+  const percent = Math.min(100, Math.round((used / limit) * 100));
+  const tone =
+    percent >= 90 ? "bg-red-400" : percent >= 70 ? "bg-amber-400" : "bg-accent";
+
+  return (
+    <span className="block h-1.5 w-20 overflow-hidden rounded-full bg-[#26262A]">
+      <span className={`block h-full ${tone}`} style={{ width: `${percent}%` }} />
+    </span>
+  );
+}
+
+/** The chat header's Gemini quota readout. The counts are Tempo's own; Google's
+ * limit and reset time appear once a 429 reports them. */
+function QuotaBadge({ quota }: { quota: QuotaStatus }) {
+  const countdown = useCountdown(quota.limited_until);
+  if (!quota.configured) return null;
+
+  const detail = [
+    quota.model,
+    `${quota.requests_last_minute} request(s) in the last minute`,
+    `${quota.requests_last_24h} in the last 24 hours`,
+    quota.minute_limit ? `Google reports ${quota.minute_limit} requests/minute` : "",
+    quota.day_limit ? `${quota.day_limit} requests/day` : "",
+    quota.last_used_at ? `Last request ${formatWhen(quota.last_used_at)}` : "No requests yet",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  if (quota.limited_until) {
+    return (
+      <div
+        className="flex items-center gap-2 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2"
+        title={detail}
+      >
+        <Gauge size={15} className="shrink-0 text-amber-400" />
+        <span className="text-[11px] leading-tight text-amber-200">
+          Gemini limit reached
+          {quota.limit_scope === "day" ? " for today" : ""}
+          <br />
+          <span className="text-amber-300/80">
+            resets in {countdown || "a moment"}
+          </span>
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col items-end gap-1.5" title={detail}>
+      <div className="flex items-center gap-1.5 text-[11px] text-muted">
+        <Gauge size={13} />
+        <span className="tabular-nums">
+          {quota.requests_last_minute}
+          {quota.minute_limit ? `/${quota.minute_limit}` : ""} req/min
+        </span>
+        <span className="text-[#3A3A3F]">·</span>
+        <span className="tabular-nums">
+          {quota.requests_last_24h}
+          {quota.day_limit ? `/${quota.day_limit}` : ""} in 24h
+        </span>
+      </div>
+
+      {(quota.minute_limit || quota.day_limit) && (
+        <div className="flex items-center gap-2">
+          <QuotaMeter used={quota.requests_last_minute} limit={quota.minute_limit} />
+          <QuotaMeter used={quota.requests_last_24h} limit={quota.day_limit} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ProposalCard({
   proposal,
   state,
@@ -189,6 +298,7 @@ function ChatInterface({
   const [memoryDraft, setMemoryDraft] = useState("");
   const [memorySaving, setMemorySaving] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [quota, setQuota] = useState<QuotaStatus | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   // Prompt ids already sent, so re-renders never send one twice.
   const handledPrompt = useRef<number | null>(null);
@@ -198,6 +308,17 @@ function ChatInterface({
     if (!active) return;
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, isTyping, active]);
+
+  // The header's quota readout. Chatting still works when it is unavailable.
+  const refreshQuota = useCallback(async () => {
+    try {
+      const response = await fetch("/api/ai/quota");
+      if (!response.ok) return;
+      setQuota(await response.json());
+    } catch {
+      // Leave the last reading on screen.
+    }
+  }, []);
 
   const refreshConversations = useCallback(async () => {
     try {
@@ -228,6 +349,18 @@ function ChatInterface({
       cancelled = true;
     };
   }, [active]);
+
+  // Poll the quota while the chat is visible, so the counters and the reset
+  // countdown stay current even when nothing is being sent.
+  useEffect(() => {
+    if (!active) return;
+    const initial = window.setTimeout(() => void refreshQuota(), 0);
+    const timer = window.setInterval(() => void refreshQuota(), 15_000);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+    };
+  }, [active, refreshQuota]);
 
   const appendMessage = (
     role: ChatMessage["role"],
@@ -347,6 +480,7 @@ function ChatInterface({
       );
     } finally {
       setIsTyping(false);
+      void refreshQuota();
     }
   };
 
@@ -526,8 +660,8 @@ function ChatInterface({
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="border-b border-border px-6 py-4">
-          <div className="flex items-center gap-3">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-6 py-4">
+          <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent text-[#0A0A0B]">
               <Sparkles size={20} strokeWidth={2.5} />
             </div>
@@ -538,6 +672,8 @@ function ChatInterface({
               <p className="truncate text-xs text-muted">{currentTitle}</p>
             </div>
           </div>
+
+          {quota && <QuotaBadge quota={quota} />}
         </header>
 
         <div className="flex-1 overflow-y-auto px-6 py-4">

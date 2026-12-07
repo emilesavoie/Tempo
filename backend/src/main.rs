@@ -6,6 +6,7 @@ mod history;
 mod intensity;
 mod models;
 mod planner;
+mod quota;
 mod readiness;
 mod summary;
 mod weekly;

@@ -16,6 +16,7 @@ use crate::{
     client::IntervalsClient,
     chat::ChatHandler,
     history::{self, Role},
+    quota::{QuotaSnapshot, QuotaTracker},
     readiness::{self, Readiness, Thresholds},
     summary::{self, Summary},
     config::Config,
@@ -39,6 +40,8 @@ struct AppState {
     store: history::Store,
     /// Serialises writing the history file; only one writer at a time.
     history_lock: Mutex<()>,
+    /// Gemini usage and the last reported quota reset, shown by the chat.
+    quota: Arc<QuotaTracker>,
 }
 
 #[derive(Deserialize)]
@@ -207,7 +210,7 @@ async fn run_chat(
         }
     };
 
-    let chat_handler = ChatHandler::new(config);
+    let chat_handler = ChatHandler::new(config, state.quota.clone());
     let (reply, proposal) = match chat_handler
         .handle_streaming(
             query.clone(),
@@ -401,6 +404,12 @@ async fn delete_conversation(
     }
 }
 
+/// Gemini usage measured by Tempo, plus the limit and reset time Google
+/// reports when a quota runs out. Polled by the chat header.
+async fn ai_quota(State(state): State<Arc<AppState>>) -> Json<QuotaSnapshot> {
+    Json(state.quota.snapshot())
+}
+
 /// The coach's long-term memory, as shown in the chat sidebar.
 async fn get_memory(State(state): State<Arc<AppState>>) -> Json<MemoryResponse> {
     Json(MemoryResponse {
@@ -572,12 +581,18 @@ pub fn router(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let quota = Arc::new(QuotaTracker::new(
+        ChatHandler::model_name(),
+        ChatHandler::is_configured(),
+    ));
+
     let state = Arc::new(AppState {
         client,
         config: RwLock::new(config),
         config_path,
         store: history::Store::new(data_dir),
         history_lock: Mutex::new(()),
+        quota,
     });
 
     // The weekly review runs on the server's own clock, not on a request.
@@ -597,6 +612,7 @@ pub fn router(
         .route("/api/calendar", get(calendar))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/chat/stream", post(handle_chat_stream))
+        .route("/api/ai/quota", get(ai_quota))
         .route("/api/chat/conversations", get(list_conversations))
         .route(
             "/api/chat/conversations/{id}",

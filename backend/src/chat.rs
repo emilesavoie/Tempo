@@ -5,6 +5,7 @@
 //! a key the handler explains how to configure it instead of inventing an
 //! answer.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -18,6 +19,7 @@ use crate::config::Config;
 use crate::history::Message;
 use crate::models::Activity;
 use crate::planner;
+use crate::quota::QuotaTracker;
 use crate::readiness::{Readiness, Verdict};
 use crate::summary::Summary;
 
@@ -32,25 +34,33 @@ pub struct ChatHandler {
     config: Option<Config>,
     api_key: Option<String>,
     model: String,
+    /// Shared with the API's quota endpoint and the weekly review, so usage
+    /// counts every call this app makes, not just the visible chat.
+    quota: Arc<QuotaTracker>,
 }
 
 impl ChatHandler {
-    pub fn new(config: Option<Config>) -> Self {
-        let api_key = std::env::var("GEMINI_API_KEY")
-            .ok()
-            .map(|key| key.trim().to_string())
-            .filter(|key| !key.is_empty());
-        let model = std::env::var("GEMINI_MODEL")
+    pub fn new(config: Option<Config>, quota: Arc<QuotaTracker>) -> Self {
+        Self {
+            config,
+            api_key: api_key(),
+            model: Self::model_name(),
+            quota,
+        }
+    }
+
+    /// The Gemini model in use, for the quota panel.
+    pub fn model_name() -> String {
+        std::env::var("GEMINI_MODEL")
             .ok()
             .map(|model| model.trim().to_string())
             .filter(|model| !model.is_empty())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+    }
 
-        Self {
-            config,
-            api_key,
-            model,
-        }
+    /// Whether a key is set at all; without one nothing is sent to Gemini.
+    pub fn is_configured() -> bool {
+        api_key().is_some()
     }
 
     /// Produce the reply for `user_query`, enriched with whatever training
@@ -118,6 +128,7 @@ impl ChatHandler {
 
         let started = std::time::Instant::now();
         let level = thinking_level(&self.model);
+        self.quota.record_request();
         let mut reply = post_gemini(
             &client,
             &url,
@@ -131,8 +142,9 @@ impl ChatHandler {
         if reply.0 == reqwest::StatusCode::BAD_REQUEST && level.is_some() {
             eprintln!(
                 "Gemini rejected thinkingConfig, retrying with the model default: {}",
-                truncate(&reply.1, 200)
+                truncate(&reply.2, 200)
             );
+            self.quota.record_request();
             reply = post_gemini(
                 &client,
                 &url,
@@ -142,8 +154,16 @@ impl ChatHandler {
             .await?;
         }
 
-        let (status, text) = reply;
+        let (status, headers, text) = reply;
+        let wait = retry_after(&headers);
+        self.quota.record_response(status.as_u16(), wait, &text);
+
         if !status.is_success() {
+            // The quota panel already has the numbers; the chat gets a sentence
+            // with the reset time instead of Google's raw JSON.
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(anyhow!(QuotaTracker::limit_message(wait, &text)));
+            }
             return Err(anyhow!(
                 "Gemini returned {status}: {}",
                 truncate(&text, 300)
@@ -486,13 +506,13 @@ fn history_contents(earlier_messages: &[Message]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Sends one request and returns its status with the raw body.
+/// Sends one request and returns its status, headers and raw body.
 async fn post_gemini(
     client: &reqwest::Client,
     url: &str,
     api_key: &str,
     body: &serde_json::Value,
-) -> Result<(reqwest::StatusCode, String)> {
+) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, String)> {
     let response = client
         .post(url)
         .header("x-goog-api-key", api_key)
@@ -502,11 +522,28 @@ async fn post_gemini(
         .context("could not reach the Gemini API")?;
 
     let status = response.status();
+    let headers = response.headers().clone();
     let text = response
         .text()
         .await
         .context("could not read the Gemini response")?;
-    Ok((status, text))
+    Ok((status, headers, text))
+}
+
+/// `Retry-After` in seconds, when Gemini sends one.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// The key from the environment, trimmed; `None` when unset or blank.
+fn api_key() -> Option<String> {
+    std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
 }
 
 /// How many of the most recent workouts are sent to the model: roughly a week
@@ -676,6 +713,16 @@ struct GeminiPart {
 mod tests {
     use super::*;
 
+    /// A handler with no key, so the prompt builders can be tested offline.
+    fn test_handler() -> ChatHandler {
+        ChatHandler {
+            config: None,
+            api_key: None,
+            model: DEFAULT_MODEL.to_string(),
+            quota: Arc::new(QuotaTracker::new(DEFAULT_MODEL.to_string(), false)),
+        }
+    }
+
     fn activity(date: &str, name: &str, kind: &str) -> Activity {
         Activity {
             start_date_local: Some(date.to_string()),
@@ -830,11 +877,7 @@ mod tests {
 
     #[test]
     fn the_prompt_points_at_the_newest_workout() {
-        let handler = ChatHandler {
-            config: None,
-            api_key: None,
-            model: DEFAULT_MODEL.to_string(),
-        };
+        let handler = test_handler();
         let activities = vec![activity(
             "2026-12-03T07:00:00",
             "Sherbrooke Running",
@@ -847,11 +890,7 @@ mod tests {
 
     #[test]
     fn the_prompt_writes_swim_workouts_by_distance() {
-        let handler = ChatHandler {
-            config: None,
-            api_key: None,
-            model: DEFAULT_MODEL.to_string(),
-        };
+        let handler = test_handler();
         let prompt = handler.build_system_prompt(None, &[], &[], "");
 
         assert!(prompt.contains("by distance, not duration"), "{prompt}");
@@ -880,11 +919,7 @@ mod tests {
 
     #[test]
     fn the_prompt_writes_run_workouts_by_duration_and_heart_rate() {
-        let handler = ChatHandler {
-            config: None,
-            api_key: None,
-            model: DEFAULT_MODEL.to_string(),
-        };
+        let handler = test_handler();
         let prompt = handler.build_system_prompt(None, &[], &[], "");
 
         assert!(
@@ -917,11 +952,7 @@ mod tests {
     fn the_prompt_breaks_the_week_down_by_sport() {
         use crate::summary::{Recovery, Sport, SportTotals, WeekSummary};
 
-        let handler = ChatHandler {
-            config: None,
-            api_key: None,
-            model: DEFAULT_MODEL.to_string(),
-        };
+        let handler = test_handler();
 
         let mut by_sport = std::collections::BTreeMap::new();
         by_sport.insert(
@@ -980,11 +1011,7 @@ mod tests {
 
     #[test]
     fn the_prompt_explains_strava_sessions_instead_of_missing_data() {
-        let handler = ChatHandler {
-            config: None,
-            api_key: None,
-            model: DEFAULT_MODEL.to_string(),
-        };
+        let handler = test_handler();
         let stub: Activity = serde_json::from_str(STRAVA_STUB).unwrap();
         let prompt = handler.build_system_prompt(None, &[stub], &[], "");
         assert!(prompt.contains("Strava-synced session"), "{prompt}");
@@ -1031,11 +1058,7 @@ mod tests {
 
     #[test]
     fn the_prompt_carries_todays_date_and_the_proposal_rules() {
-        let handler = ChatHandler {
-            config: None,
-            api_key: None,
-            model: DEFAULT_MODEL.to_string(),
-        };
+        let handler = test_handler();
         let prompt = handler.build_system_prompt(None, &[], &[], "");
         assert!(prompt.contains("Today is "), "{prompt}");
         assert!(prompt.contains("[tricoach-workout]"), "{prompt}");
@@ -1151,11 +1174,7 @@ mod tests {
 
     #[test]
     fn memory_and_earlier_messages_reach_the_system_prompt() {
-        let handler = ChatHandler {
-            config: None,
-            api_key: None,
-            model: DEFAULT_MODEL.to_string(),
-        };
+        let handler = test_handler();
         let prompt = handler.build_system_prompt(
             None,
             &[],
@@ -1172,11 +1191,7 @@ mod tests {
 
     #[test]
     fn an_empty_memory_says_so_instead_of_inventing_notes() {
-        let handler = ChatHandler {
-            config: None,
-            api_key: None,
-            model: DEFAULT_MODEL.to_string(),
-        };
+        let handler = test_handler();
         let prompt = handler.build_system_prompt(None, &[], &[], "");
         assert!(prompt.contains("Coach memory: empty"), "{prompt}");
         assert!(prompt.contains("This is the first message"), "{prompt}");

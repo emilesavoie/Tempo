@@ -32,6 +32,50 @@ assets built into the image.
 Both host ports can be changed with `FRONTEND_PORT` / `BACKEND_PORT` when
 running compose.
 
+## Access from your phone (Tailscale)
+
+The app has no login of its own, so keep it on the tailnet: Tailscale is the
+access control. The frontend uses relative `/api/...` calls, so it works
+unchanged under any hostname.
+
+### Docker (recommended)
+
+Compose publishes the frontend on `0.0.0.0:8080`, so it is already reachable
+from your other tailnet devices at `http://<tailscale-ip>:8080`. To use the
+machine's MagicDNS name with a real certificate, put Tailscale's HTTPS proxy in
+front of nginx:
+
+```bash
+tailscale serve --bg 8080
+```
+
+Then open the printed `https://<machine>.<tailnet>.ts.net` URL on the phone.
+This keeps the app inside the tailnet; do not open 8080 in the host firewall.
+
+### Dev server
+
+`npm run dev` listens on all interfaces on port 5173 and accepts `.ts.net`
+hostnames, so either the raw tailnet IP works directly:
+
+```
+http://<tailscale-ip>:5173
+```
+
+or serve it over HTTPS with a certificate:
+
+```bash
+cd frontend && npm run dev
+tailscale serve --bg 5173
+```
+
+Notes:
+
+- `tailscale serve` needs HTTPS certificates enabled for the tailnet
+  (admin console -> DNS -> HTTPS certificates).
+- The backend stays on `127.0.0.1:3000`; only the frontend port needs to be
+  reachable, and Vite or nginx proxies `/api` to it.
+- Anyone on the tailnet can use the app, since it has no other authentication.
+
 ## Environment
 
 The compose service reads `./.env` through `env_file`. Required for dashboard

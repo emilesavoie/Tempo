@@ -190,7 +190,16 @@ docker compose up -d --build
 | http://localhost:3000 | Backend API directly |
 
 Both host ports must be free; override the host side with `FRONTEND_PORT` /
-`BACKEND_PORT` if they are not. Saved settings, conversations and the coach
+`BACKEND_PORT` if they are not.
+
+### Access from your phone (Tailscale)
+
+The app is already listening on the tailnet, so a phone on the same Tailscale
+network can open `http://<tailscale-ip>:8080` (Docker) or
+`http://<tailscale-ip>:5173` (dev server). For a certificate and a MagicDNS
+name, put Tailscale's HTTPS proxy in front: `tailscale serve --bg 8080` (or
+`5173`), then open the printed `https://<machine>.<tailnet>.ts.net` URL. See
+[DEPLOYMENT.md](DEPLOYMENT.md) for details and caveats. Saved settings, conversations and the coach
 memory are stored in the `tempo-config` named volume under `/app/config`, so
 they survive container restarts. See [DEPLOYMENT.md](DEPLOYMENT.md) for logs and troubleshooting.
 

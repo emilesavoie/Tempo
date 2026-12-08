@@ -13,6 +13,15 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
+import ReactMarkdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkBreaks from "remark-breaks";
+
+// The coach answers in markdown, so its bubbles are rendered rather than shown
+// as raw text. Links open in a new tab so reading one does not close the app.
+const markdownComponents: Components = {
+  a: (props) => <a {...props} target="_blank" rel="noreferrer" />,
+};
 
 // -----------------------------------------------------------------------------
 // Chat Message Types
@@ -750,9 +759,20 @@ function ChatInterface({
                       : "bg-surface"
                   }`}
                 >
-                  <div className="whitespace-pre-wrap text-sm leading-relaxed">
-                    {msg.content}
-                  </div>
+                  {msg.role === "assistant" ? (
+                    <div className="space-y-2 text-sm leading-relaxed [&_a]:underline [&_a]:underline-offset-2 [&_blockquote]:border-l-2 [&_blockquote]:border-border [&_blockquote]:pl-3 [&_blockquote]:text-muted [&_code]:rounded [&_code]:bg-[#0A0A0B] [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-[13px] [&_em]:italic [&_h1]:text-base [&_h1]:font-semibold [&_h2]:text-sm [&_h2]:font-semibold [&_h3]:text-sm [&_h3]:font-semibold [&_hr]:border-border [&_li]:my-0.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-[#0A0A0B] [&_pre]:p-3 [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_strong]:font-semibold [&_table]:w-full [&_td]:py-1 [&_td]:pr-3 [&_th]:py-1 [&_th]:pr-3 [&_th]:text-left [&_ul]:list-disc [&_ul]:pl-5">
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm, remarkBreaks]}
+                        components={markdownComponents}
+                      >
+                        {msg.content}
+                      </ReactMarkdown>
+                    </div>
+                  ) : (
+                    <div className="whitespace-pre-wrap text-sm leading-relaxed">
+                      {msg.content}
+                    </div>
+                  )}
 
                   <p className="mt-3 text-xs opacity-60">
                     {msg.timestamp.toLocaleTimeString([], {

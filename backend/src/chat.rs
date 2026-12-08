@@ -65,7 +65,8 @@ impl ChatHandler {
 
     /// Produce the reply for `user_query`, enriched with whatever training
     /// context is available. Errors are reported in-band so the chat UI can
-    /// show them as an assistant message.
+    /// show them as an assistant message; the flag says whether asking again
+    /// may succeed, so the UI can offer a retry.
     pub async fn handle_streaming(
         &self,
         user_query: String,
@@ -73,24 +74,42 @@ impl ChatHandler {
         activities: &[Activity],
         earlier_messages: &[Message],
         memory: &str,
-    ) -> Result<mpsc::Receiver<String>> {
+    ) -> Result<(mpsc::Receiver<String>, bool)> {
         let (tx, rx) = mpsc::channel::<String>(32);
         let system_prompt =
             self.build_system_prompt(dashboard_data, activities, earlier_messages, memory);
 
-        let reply = match &self.api_key {
+        let (reply, retryable) = match &self.api_key {
             Some(api_key) => match self
                 .call_gemini(api_key, &system_prompt, &user_query, earlier_messages)
                 .await
             {
-                Ok(text) if !text.trim().is_empty() => text,
-                Ok(_) => "The AI Coach returned an empty response. Try rephrasing your question."
-                    .to_string(),
-                Err(err) => format!("The AI Coach request failed: {err:#}"),
+                Ok(text) if !text.trim().is_empty() => (text, false),
+                Ok(_) => (
+                    "The AI Coach returned an empty response. Try rephrasing your question."
+                        .to_string(),
+                    false,
+                ),
+                Err(err) => {
+                    let retryable = err.downcast_ref::<TransientError>().is_some();
+                    let reply = if retryable {
+                        // Gemini's 5xx bodies are a wall of JSON; say what
+                        // happened and let the athlete retry from the chat.
+                        "The AI Coach is temporarily unavailable because Gemini is busy. \
+                         Please try again in a moment."
+                            .to_string()
+                    } else {
+                        format!("The AI Coach request failed: {err:#}")
+                    };
+                    (reply, retryable)
+                }
             },
-            None => "AI Coach isn't configured yet. Set GEMINI_API_KEY in the backend \
-                     environment and restart it, then try again."
-                .to_string(),
+            None => (
+                "AI Coach isn't configured yet. Set GEMINI_API_KEY in the backend \
+                 environment and restart it, then try again."
+                    .to_string(),
+                false,
+            ),
         };
 
         // Send in chunks so a future SSE handler can forward them incrementally.
@@ -106,7 +125,7 @@ impl ChatHandler {
             start = end;
         }
 
-        Ok(rx)
+        Ok((rx, retryable))
     }
 
     /// One call to the Gemini `generateContent` endpoint, with the earlier
@@ -164,10 +183,12 @@ impl ChatHandler {
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 return Err(anyhow!(QuotaTracker::limit_message(wait, &text)));
             }
-            return Err(anyhow!(
-                "Gemini returned {status}: {}",
-                truncate(&text, 300)
-            ));
+            let message = format!("Gemini returned {status}: {}", truncate(&text, 300));
+            return Err(if is_transient(status) {
+                transient(message)
+            } else {
+                anyhow!(message)
+            });
         }
 
         let parsed: GeminiResponse =
@@ -519,7 +540,7 @@ async fn post_gemini(
         .json(body)
         .send()
         .await
-        .context("could not reach the Gemini API")?;
+        .map_err(|err| transient(format!("could not reach the Gemini API: {err}")))?;
 
     let status = response.status();
     let headers = response.headers().clone();
@@ -528,6 +549,29 @@ async fn post_gemini(
         .await
         .context("could not read the Gemini response")?;
     Ok((status, headers, text))
+}
+
+/// A failure worth retrying, such as Gemini answering 503 under load. It is a
+/// distinct type so the chat handler can offer a retry instead of showing a
+/// dead end.
+#[derive(Debug)]
+struct TransientError(String);
+
+impl std::fmt::Display for TransientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransientError {}
+
+fn transient(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(TransientError(message.into()))
+}
+
+/// Overload and gateway failures are temporary; a 4xx usually is not.
+fn is_transient(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT
 }
 
 /// `Retry-After` in seconds, when Gemini sends one.

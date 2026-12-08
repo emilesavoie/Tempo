@@ -10,6 +10,7 @@ import {
   Trash2,
   BookOpen,
   Gauge,
+  RefreshCw,
   X,
 } from "lucide-react";
 
@@ -33,6 +34,10 @@ interface ChatMessage {
   /** Set when the coach designed a session the athlete can add to the calendar. */
   proposal?: WorkoutProposal;
   proposalState?: "saved" | "dismissed";
+  /** Set on a failure that only needs another attempt, e.g. Gemini was busy. */
+  retryable?: boolean;
+  /** The question to send again when the athlete clicks Retry. */
+  retryQuery?: string;
 }
 
 /** A conversation as stored by the backend. */
@@ -60,6 +65,8 @@ interface Conversation {
 
 type ChatResponse = {
   reply: string;
+  /** True when the backend failed temporarily and asking again may work. */
+  retryable?: boolean;
   proposal?: WorkoutProposal;
   conversation_id?: string;
   title?: string;
@@ -366,6 +373,8 @@ function ChatInterface({
     role: ChatMessage["role"],
     content: string,
     proposal?: WorkoutProposal,
+    retryable = false,
+    retryQuery?: string,
   ) => {
     setMessages((prev) => [
       ...prev,
@@ -375,6 +384,8 @@ function ChatInterface({
         content,
         timestamp: new Date(),
         proposal,
+        retryable,
+        retryQuery,
       },
     ]);
   };
@@ -434,6 +445,64 @@ function ChatInterface({
     }
   };
 
+  // Ask the backend for a reply. `replaceId` swaps a failed reply in place, so
+  // a retry does not leave the question or the error on screen twice.
+  const requestReply = async (
+    text: string,
+    conversation: string | null,
+    replaceId?: string,
+  ) => {
+    setIsTyping(true);
+
+    try {
+      const response = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: text, conversation_id: conversation }),
+      });
+
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(detail || `Request failed with status ${response.status}`);
+      }
+
+      const body: ChatResponse = await response.json();
+
+      if (replaceId) {
+        updateMessage(replaceId, {
+          content: body.reply,
+          proposal: body.proposal,
+          retryable: body.retryable ?? false,
+        });
+      } else {
+        appendMessage(
+          "assistant",
+          body.reply,
+          body.proposal,
+          body.retryable ?? false,
+          text,
+        );
+      }
+
+      if (body.conversation_id) setConversationId(body.conversation_id);
+      void refreshConversations();
+    } catch (err) {
+      const content =
+        err instanceof Error
+          ? `I couldn't reach the AI Coach: ${err.message}`
+          : "I couldn't reach the AI Coach. Check that the backend is running.";
+
+      if (replaceId) {
+        updateMessage(replaceId, { content, retryable: true });
+      } else {
+        appendMessage("assistant", content, undefined, true, text);
+      }
+    } finally {
+      setIsTyping(false);
+      void refreshQuota();
+    }
+  };
+
   // Send the question to the backend, which keeps the conversation on disk and
   // talks to Gemini when configured. `fresh` starts a new conversation instead
   // of continuing the open one; the calendar shortcuts use it so each analysis
@@ -452,36 +521,13 @@ function ChatInterface({
 
     appendMessage("user", text);
     setInputValue("");
-    setIsTyping(true);
+    await requestReply(text, conversation);
+  };
 
-    try {
-      const response = await fetch("/api/chat/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: text, conversation_id: conversation }),
-      });
-
-      if (!response.ok) {
-        const detail = await response.text();
-        throw new Error(detail || `Request failed with status ${response.status}`);
-      }
-
-      const body: ChatResponse = await response.json();
-      appendMessage("assistant", body.reply, body.proposal);
-
-      if (body.conversation_id) setConversationId(body.conversation_id);
-      void refreshConversations();
-    } catch (err) {
-      appendMessage(
-        "assistant",
-        err instanceof Error
-          ? `I couldn't reach the AI Coach: ${err.message}`
-          : "I couldn't reach the AI Coach. Check that the backend is running.",
-      );
-    } finally {
-      setIsTyping(false);
-      void refreshQuota();
-    }
+  // A temporary failure keeps the question on screen; ask it again.
+  const retryMessage = (message: ChatMessage) => {
+    if (isTyping || !message.retryQuery) return;
+    void requestReply(message.retryQuery, conversationId, message.id);
   };
 
   // A question handed over by the calendar's "Analyze" or "How to execute"
@@ -714,6 +760,21 @@ function ChatInterface({
                       minute: "2-digit",
                     })}
                   </p>
+
+                  {msg.retryable && msg.retryQuery && (
+                    <button
+                      type="button"
+                      onClick={() => retryMessage(msg)}
+                      disabled={isTyping}
+                      className="mt-3 flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-xs text-[#C7C7CC] transition hover:border-accent/50 hover:text-white disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        size={13}
+                        className={isTyping ? "animate-spin" : ""}
+                      />
+                      Retry
+                    </button>
+                  )}
 
                   {msg.proposal && (
                     <ProposalCard

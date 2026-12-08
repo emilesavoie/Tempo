@@ -100,6 +100,9 @@ struct DashboardResponse {
 #[derive(Serialize)]
 struct ChatResponse {
     reply: String,
+    /// True when the failure was temporary (Gemini overloaded), so the chat
+    /// can offer to ask again instead of ending the conversation there.
+    retryable: bool,
     /// A session the coach designed, shown to the athlete as a confirm card.
     /// Nothing is written to the calendar until they accept it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -211,7 +214,7 @@ async fn run_chat(
     };
 
     let chat_handler = ChatHandler::new(config, state.quota.clone());
-    let (reply, proposal) = match chat_handler
+    let (reply, proposal, retryable) = match chat_handler
         .handle_streaming(
             query.clone(),
             dashboard_data,
@@ -221,7 +224,7 @@ async fn run_chat(
         )
         .await
     {
-        Ok(mut stream) => {
+        Ok((mut stream, retryable)) => {
             let mut full_response = String::new();
             while let Some(chunk) = stream.recv().await {
                 full_response.push_str(&chunk);
@@ -251,9 +254,9 @@ async fn run_chat(
                 }
             });
 
-            (reply, proposal)
+            (reply, proposal, retryable)
         }
-        Err(err) => (format!("Error: {err}"), None),
+        Err(err) => (format!("Error: {err}"), None, false),
     };
 
     // The conversation is saved even when the answer is an error message, so
@@ -270,6 +273,7 @@ async fn run_chat(
 
     ChatResponse {
         reply,
+        retryable,
         proposal,
         conversation_id: saved.as_ref().map(|(id, _)| id.clone()),
         title: saved.map(|(_, title)| title),

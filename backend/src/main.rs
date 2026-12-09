@@ -1,10 +1,15 @@
 mod calendar;
 mod client;
 mod config;
+mod chat;
+mod history;
+mod intensity;
 mod models;
 mod planner;
+mod quota;
 mod readiness;
 mod summary;
+mod weekly;
 mod api;
 
 use std::io::Write as _;
@@ -15,7 +20,7 @@ use chrono::{Duration, Local};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "tricoach", about = "AI triathlon planner backed by intervals.icu")]
+#[command(name = "tempo", about = "Triathlon training dashboard powered by intervals.icu")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -28,11 +33,11 @@ enum Command {
         /// How many days of weekly history to include
         #[arg(long, default_value_t = 28)]
         days: i64,
-        /// Print JSON (the form we'll later hand to the LLM) instead of text
+        /// Print JSON instead of text
         #[arg(long)]
         json: bool,
     },
-    /// Rules-based daily check: go, go easy, or rest
+    /// Rules-based daily check: GO, EASY, or REST
     Readiness {
         /// Print JSON instead of text
         #[arg(long)]
@@ -69,6 +74,10 @@ enum Command {
         /// Port to listen on
         #[arg(long, default_value_t = 3000)]
         port: u16,
+
+        /// Path to the training config. It is created when the frontend saves settings.
+        #[arg(long, default_value = "tricoach.toml")]
+        config: PathBuf,
     },
 }
 
@@ -84,7 +93,11 @@ async fn main() -> Result<()> {
             keep,
             cleanup,
         } => run_write_test(send, keep, cleanup).await,
-        Command::Serve { host, port } => run_server(&host, port).await
+        Command::Serve {
+            host,
+            port,
+            config,
+        } => run_server(&host, port, &config).await,
     }
 }
 
@@ -181,7 +194,7 @@ async fn run_write_test(send: bool, keep: bool, cleanup: bool) -> Result<()> {
     );
 
     if keep {
-        println!("\nLeft on your calendar. Remove it later with: tricoach write-test --cleanup");
+        println!("\nLeft on your calendar. Remove it later with: tempo write-test --cleanup");
         return Ok(());
     }
 
@@ -199,9 +212,22 @@ async fn run_write_test(send: bool, keep: bool, cleanup: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_server(host: &str, port: u16) -> Result<()> {
+async fn run_server(host: &str, port: u16, config_path: &std::path::Path) -> Result<()> {
     let client = client_from_env()?;
-    let app = api::router(client);
+
+    // Config is optional: the dashboard works without it. The chat is told not
+    // to assume a race or weekly volume until settings are saved.
+    let config = if config_path.exists() {
+        Some(config::Config::load(config_path)?)
+    } else {
+        println!(
+            "No config at {}. Plan settings stay unavailable until one is saved.",
+            config_path.display()
+        );
+        None
+    };
+
+    let app = api::router(client, config_path.to_path_buf(), config);
 
     let address = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&address)
@@ -209,7 +235,9 @@ async fn run_server(host: &str, port: u16) -> Result<()> {
         .with_context(|| format!("failed to bind to {address}"))?;
 
     println!("Tempo API listening on http://{address}");
-    println!("Dashboard endpoint: http://{address}/api/dashboard");
+    println!("Calendar endpoint: http://{address}/api/calendar");
+    println!("Weekly review: Sunday 22:00 local time (stored as a saved conversation)");
+    println!("Health check: http://{address}/health");
 
     axum::serve(listener, app)
         .await
